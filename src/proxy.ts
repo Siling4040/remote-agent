@@ -93,6 +93,7 @@ function findEffortOption(configOptions: AcpConfigOption[]): AcpConfigOption | u
       opt.id === "thought_level" ||
       opt.category === "thought_level" ||
       opt.id === "effort" ||
+      opt.id === "reasoning_effort" ||
       opt.category === "reasoning_effort",
   );
 }
