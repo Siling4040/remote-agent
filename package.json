@@ -1,0 +1,31 @@
+{
+  "name": "remote-agent",
+  "version": "0.1.0",
+  "description": "TypeScript MCP client & Streamable HTTP proxy on Host A connecting to a remote ACP agent on Host B over a single shared SSH TCP connection (ControlMaster stdio ACP + reverse tunnel -R)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "remote-agent": "./dist/cli.js",
+    "mcp-server-proxy": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "dev": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

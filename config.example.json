@@ -1,0 +1,37 @@
+{
+  "ssh": {
+    "host": "user@host-b",
+    "extraArgs": [],
+    "multiplexMode": "single-process",
+    "ensureLocalBinPath": true,
+    "localMode": false
+  },
+  "agent": {
+    "command": ["agy", "acp", "--dangerously-skip-permissions"],
+    "remoteCwd": "/path/on/host-b",
+    "autoApprove": true,
+    "sessionPerTurn": false,
+    "initTimeoutMs": 30000,
+    "turnTimeoutMs": 300000
+  },
+  "tunnel": {
+    "localHost": "127.0.0.1",
+    "localPort": 0,
+    "remoteHost": "127.0.0.1",
+    "remotePort": 0,
+    "startupTimeoutMs": 15000
+  },
+  "proxy": {
+    "aggregate": false,
+    "aggregatedServerName": "mcp-server-proxy",
+    "prefixTools": "auto"
+  },
+  "mcpServers": {
+    "local-tools": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["path/to/your_mcp_server.js"],
+      "env": {}
+    }
+  }
+}
