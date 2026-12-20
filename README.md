@@ -1,6 +1,6 @@
 # remote-agent
 
-TypeScript MCP client & Streamable HTTP proxy on **Host A** that connects to a remote ACP agent on **Host B** (such as `agy acp`) over a **single shared SSH TCP connection** carrying both:
+TypeScript MCP client & Streamable HTTP proxy on **Host A** that connects to a remote ACP agent on **Host B** over a **single shared SSH TCP connection** carrying both:
 1. the ACP `stdio` session channel, and
 2. the `-R` reverse port forward exposing Host A's proxied MCP servers to Host B.
 
@@ -13,7 +13,7 @@ Host A                                                          Host B
 │   │ message                                  │                │                             │
 │   ▼                                          │  ONE shared    │                             │
 │ remote-agent (mcp-server-proxy)              │  SSH TCP conn  │                             │
-│   ├─ AcpClient (ACP JSON-RPC over stdio) ────┼── chan 1 ─────►│ ACP Agent (e.g. `agy acp`)  │
+│   ├─ AcpClient (ACP JSON-RPC over stdio) ────┼── chan 1 ─────►│ ACP Agent (stdio server)    │
 │   │                                          │◄─ updates ─────│   • session/new receives    │
 │   ├─ McpHttpProxy (127.0.0.1:<localPort>)    │                │     http://127.0.0.1:<P_B>  │
 │   │    • Streamable HTTP + Bearer auth       │◄─ chan 2 (-R) ─│     + Authorization header  │
@@ -45,14 +45,14 @@ npm test
 # Inspect registered MCP servers & tools on Host A
 npx tsx src/cli.ts -c config.json list-tools
 
-# Interactive chat against Host B's `agy acp` (shared SSH TCP via ControlMaster)
+# Interactive chat against Host B's ACP agent (shared SSH TCP via ControlMaster)
 node dist/cli.js -c config.json --host user@host-b --auto-approve chat
 
 # Single-process shared SSH TCP mode
 node dist/cli.js -c config.json --host user@host-b --multiplex single-process --auto-approve \
   prompt "Call my local MCP tool" --json
 
-# Local mode (skip SSH; test directly against local `agy acp`)
+# Local mode (skip SSH; test directly against a local ACP agent)
 node dist/cli.js -c config.json --local --auto-approve chat
 ```
 
