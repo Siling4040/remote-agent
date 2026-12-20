@@ -1,5 +1,7 @@
 import {
   AcpClient,
+  parseAcpConfigOptions,
+  type AcpConfigOption,
   type AcpMcpServerHttp,
   type AcpModelInfo,
   type DisconnectCallback,
@@ -18,15 +20,62 @@ import { McpHttpProxy } from "./http-proxy.js";
 import { McpHub, type InMemoryMcpServer } from "./mcp-hub.js";
 import { SshSharedTransport, type LogCallback } from "./ssh-transport.js";
 
+export class SessionLockedError extends Error {
+  readonly sessionId: string;
+
+  constructor(sessionId: string, message?: string) {
+    super(message ?? `Session "${sessionId}" is currently locked by another client.`);
+    this.name = "SessionLockedError";
+    this.sessionId = sessionId;
+  }
+}
+
+export interface SessionHistoryRecord {
+  sessionId: string;
+  title: string;
+  remoteHost: string;
+  remoteCwd: string;
+  modelId?: string;
+  effort?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SessionHistoryListItem extends SessionHistoryRecord {
+  isCurrent: boolean;
+  locked: boolean;
+}
+
+export interface SessionHistoryStorageCallbacks {
+  /** Persist or update a session record created or updated on this client. */
+  save: (record: SessionHistoryRecord) => void | Promise<void>;
+  /** Load all saved session records. */
+  loadAll: () => SessionHistoryRecord[] | Promise<SessionHistoryRecord[]>;
+  /** Optional: delete a saved session record. */
+  remove?: (sessionId: string) => void | Promise<void>;
+  /**
+   * Optional lock acquisition callback (e.g. cross-process / cross-client lock).
+   * Return true if the lock was acquired (or already owned by this caller),
+   * or false if another client currently holds the lock.
+   */
+  acquireLock?: (sessionId: string) => boolean | Promise<boolean>;
+  /** Optional: release the lock held by this caller for sessionId. */
+  releaseLock?: (sessionId: string) => void | Promise<void>;
+  /** Optional: check whether another client currently holds a lock on sessionId. */
+  isLocked?: (sessionId: string) => boolean | Promise<boolean>;
+}
+
 export interface RemoteAgentProxyOptions {
   permissionCallback?: PermissionCallback;
   updateCallback?: UpdateCallback;
   onDisconnect?: DisconnectCallback;
   log?: LogCallback;
+  sessionHistory?: SessionHistoryStorageCallbacks;
 }
 
 export interface SessionInfo {
   sessionId: string;
+  title: string;
   remoteHost: string;
   remoteMcpPort: number;
   localMcpPort: number;
@@ -35,6 +84,27 @@ export interface SessionInfo {
   agentVersion: string;
   availableModels: AcpModelInfo[];
   currentModelId: string;
+  configOptions: AcpConfigOption[];
+}
+
+function findEffortOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
+  return configOptions.find(
+    (opt) =>
+      opt.id === "thought_level" ||
+      opt.category === "thought_level" ||
+      opt.id === "effort" ||
+      opt.category === "reasoning_effort",
+  );
+}
+
+function findModelOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
+  return configOptions.find((opt) => opt.id === "model" || opt.category === "model");
+}
+
+function deriveFallbackTitle(promptText: string): string {
+  const singleLine = promptText.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "";
+  return singleLine.length > 72 ? `${singleLine.slice(0, 71)}…` : singleLine;
 }
 
 /**
@@ -70,7 +140,15 @@ export class RemoteAgentProxy {
   private readonly updateCallback?: UpdateCallback;
   private readonly disconnectCallback?: DisconnectCallback;
   private readonly log: LogCallback;
+  private sessionHistory?: SessionHistoryStorageCallbacks;
   private started = false;
+
+  private sessionCreatedAt = 0;
+  private sessionHasActivity = false;
+  private sessionTitleFromAgent = false;
+  private lockedSessionId: string | null = null;
+  private loadingSessionId: string | null = null;
+  private loadingSessionTitle: string | null = null;
 
   constructor(config: ProxyConfig | ProxyConfigInput, options: RemoteAgentProxyOptions = {}) {
     this.config = parseProxyConfig(config);
@@ -78,6 +156,7 @@ export class RemoteAgentProxy {
     this.updateCallback = options.updateCallback;
     this.disconnectCallback = options.onDisconnect;
     this.log = options.log ?? (() => {});
+    this.sessionHistory = options.sessionHistory;
 
     this.hub = new McpHub(this.config.mcpServers, {
       prefixTools: this.config.proxy.prefixTools,
@@ -93,6 +172,13 @@ export class RemoteAgentProxy {
 
   get isStarted(): boolean {
     return this.started && Boolean(this.acp?.isConnected) && Boolean(this.sshTransport?.isAlive);
+  }
+
+  /**
+   * Register callbacks for persisting and locking client-opened sessions (for `/resume`).
+   */
+  registerSessionHistoryStorage(callbacks: SessionHistoryStorageCallbacks): void {
+    this.sessionHistory = callbacks;
   }
 
   registerMcpServer(name: string, serverConfig: McpServerConfig): void {
@@ -131,11 +217,14 @@ export class RemoteAgentProxy {
       const acpChannel = this.sshTransport.spawnAcpChannel(this.config.agent);
       this.acp = new AcpClient(this.config.agent, {
         permissionCallback: this.permissionCallback,
-        updateCallback: this.updateCallback,
+        updateCallback: (params) => this.handleInternalUpdate(params),
         onDisconnect: (reason) => {
           this.started = false;
           this.sessionId = null;
           this.sessionInfo = null;
+          this.sessionHasActivity = false;
+          this.sessionTitleFromAgent = false;
+          void this.releaseCurrentLock();
           this.disconnectCallback?.(reason);
         },
         log: this.log,
@@ -196,6 +285,8 @@ export class RemoteAgentProxy {
       throw new Error("Shared SSH transport is no longer alive");
     }
 
+    await this.releaseCurrentLock();
+
     const resolvedCwd =
       options.cwd?.trim() ||
       this.config.agent.remoteCwd.trim() ||
@@ -210,9 +301,17 @@ export class RemoteAgentProxy {
       preferredModel: options.preferredModel,
     });
 
+    await this.acquireLockFor(res.sessionId);
+
+    const now = Date.now();
+    this.sessionCreatedAt = now;
+    this.sessionHasActivity = false;
+    this.sessionTitleFromAgent = false;
+
     const info: SessionInfo = {
       sessionId: res.sessionId,
-      remoteHost: this.config.ssh.localMode ? "localhost" : (this.config.ssh.host ?? ""),
+      title: "",
+      remoteHost: this.getRemoteHostLabel(),
       remoteMcpPort: this.sshTransport.remotePort,
       localMcpPort: this.httpProxy.localPort,
       remoteCwd: resolvedCwd,
@@ -220,20 +319,215 @@ export class RemoteAgentProxy {
       agentVersion: this.acp.agentInfo.version,
       availableModels: res.availableModels,
       currentModelId: res.currentModelId,
+      configOptions: res.configOptions,
     };
     this.sessionId = res.sessionId;
     this.sessionInfo = info;
     return info;
   }
 
+  /**
+   * Resume a previously saved session by ID.
+   * Acquires the session lock (if `acquireLock` is registered) before opening the session on the remote ACP agent.
+   */
+  async resumeSession(
+    sessionId: string,
+    options: {
+      cwd?: string;
+      replayHistory?: boolean;
+      onUpdate?: UpdateCallback;
+    } = {},
+  ): Promise<SessionInfo> {
+    if (!this.started || !this.acp) {
+      throw new Error("RemoteAgentProxy is not started");
+    }
+    if (!this.sshTransport || !this.sshTransport.isAlive) {
+      throw new Error("Shared SSH transport is no longer alive");
+    }
+
+    const trimmedId = sessionId.trim();
+    if (!trimmedId) {
+      throw new Error("Session ID must not be empty");
+    }
+
+    const alreadyOwned = this.lockedSessionId === trimmedId;
+    if (!alreadyOwned && this.sessionHistory?.acquireLock) {
+      const ok = await this.sessionHistory.acquireLock(trimmedId);
+      if (!ok) {
+        throw new SessionLockedError(trimmedId);
+      }
+    }
+
+    const previousLocked = this.lockedSessionId;
+    const savedRecord = await this.findSavedRecord(trimmedId);
+    const resolvedCwd =
+      options.cwd?.trim() ||
+      savedRecord?.remoteCwd?.trim() ||
+      this.config.agent.remoteCwd.trim() ||
+      this.sshTransport.remoteHome ||
+      this.acp.remoteHome ||
+      (this.config.ssh.localMode ? process.cwd() : "/");
+
+    const mcpServers = this.buildAcpMcpServers();
+    const wantReplay = options.replayHistory !== false;
+
+    this.loadingSessionId = trimmedId;
+    this.loadingSessionTitle = null;
+
+    let res;
+    try {
+      if (wantReplay && this.acp.supportsLoadSession) {
+        res = await this.acp.loadSession({
+          sessionId: trimmedId,
+          cwd: resolvedCwd,
+          mcpServers,
+          onUpdate: options.onUpdate,
+        });
+      } else if (this.acp.supportsResumeSession) {
+        res = await this.acp.resumeSession({
+          sessionId: trimmedId,
+          cwd: resolvedCwd,
+          mcpServers,
+        });
+      } else if (this.acp.supportsLoadSession) {
+        res = await this.acp.loadSession({
+          sessionId: trimmedId,
+          cwd: resolvedCwd,
+          mcpServers,
+          onUpdate: options.onUpdate,
+        });
+      } else {
+        throw new Error("Remote ACP agent does not advertise session/load or session/resume support.");
+      }
+    } catch (err) {
+      this.loadingSessionId = null;
+      this.loadingSessionTitle = null;
+      if (!alreadyOwned && this.sessionHistory?.releaseLock) {
+        await Promise.resolve(this.sessionHistory.releaseLock(trimmedId)).catch(() => {});
+      }
+      throw err;
+    }
+
+    const replayedTitle = this.loadingSessionTitle;
+    this.loadingSessionId = null;
+    this.loadingSessionTitle = null;
+
+    if (previousLocked && previousLocked !== res.sessionId && this.sessionHistory?.releaseLock) {
+      await Promise.resolve(this.sessionHistory.releaseLock(previousLocked)).catch(() => {});
+    }
+    this.lockedSessionId = res.sessionId;
+
+    const title = replayedTitle ?? savedRecord?.title ?? "";
+    this.sessionCreatedAt = savedRecord?.createdAt ?? Date.now();
+    this.sessionHasActivity = true;
+    this.sessionTitleFromAgent = Boolean(replayedTitle || savedRecord?.title);
+
+    const info: SessionInfo = {
+      sessionId: res.sessionId,
+      title,
+      remoteHost: this.getRemoteHostLabel(),
+      remoteMcpPort: this.sshTransport.remotePort,
+      localMcpPort: this.httpProxy.localPort,
+      remoteCwd: resolvedCwd,
+      agentName: this.acp.agentInfo.name,
+      agentVersion: this.acp.agentInfo.version,
+      availableModels: res.availableModels,
+      currentModelId: res.currentModelId,
+      configOptions: res.configOptions,
+    };
+    this.sessionId = res.sessionId;
+    this.sessionInfo = info;
+
+    await this.persistCurrentSession();
+    return info;
+  }
+
+  /**
+   * List saved sessions from the registered history storage callback, annotated
+   * with `isCurrent` and `locked` state, sorted newest first.
+   */
+  async listSavedSessions(options: { remoteHost?: string } = {}): Promise<SessionHistoryListItem[]> {
+    if (!this.sessionHistory) {
+      return [];
+    }
+    const records = await this.sessionHistory.loadAll();
+    const filterHost = options.remoteHost?.trim();
+    const filtered = filterHost
+      ? records.filter((r) => (r.remoteHost?.trim() ?? "") === filterHost)
+      : records;
+
+    const items: SessionHistoryListItem[] = [];
+    for (const rec of filtered) {
+      const isCurrent = Boolean(this.sessionId && rec.sessionId === this.sessionId);
+      let locked = false;
+      if (!isCurrent && this.sessionHistory.isLocked) {
+        try {
+          locked = Boolean(await this.sessionHistory.isLocked(rec.sessionId));
+        } catch {
+          locked = false;
+        }
+      }
+      items.push({
+        ...rec,
+        isCurrent,
+        locked,
+      });
+    }
+
+    items.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+    return items;
+  }
+
+  async setConfigOption(configId: string, value: string): Promise<AcpConfigOption[]> {
+    if (!this.acp || !this.sessionId) {
+      throw new Error("No active ACP session");
+    }
+    const updated = await this.acp.setConfigOption(this.sessionId, configId, value);
+    if (this.sessionInfo) {
+      const nextConfigOptions = updated.length > 0 ? updated : this.sessionInfo.configOptions;
+      const modelOpt = findModelOption(nextConfigOptions);
+      this.sessionInfo = {
+        ...this.sessionInfo,
+        configOptions: nextConfigOptions,
+        currentModelId: modelOpt?.currentValue || this.sessionInfo.currentModelId,
+      };
+      if (this.sessionHasActivity) {
+        await this.persistCurrentSession();
+      }
+    }
+    return this.sessionInfo?.configOptions ?? updated;
+  }
+
   async setModel(modelId: string): Promise<void> {
     if (!this.acp || !this.sessionId) {
       throw new Error("No active ACP session");
     }
+    const modelOpt = this.sessionInfo
+      ? findModelOption(this.sessionInfo.configOptions)
+      : undefined;
+    if (modelOpt && modelOpt.options.some((o) => o.value === modelId)) {
+      await this.setConfigOption(modelOpt.id, modelId);
+      return;
+    }
+
     await this.acp.setModel(this.sessionId, modelId);
     if (this.sessionInfo) {
       this.sessionInfo = { ...this.sessionInfo, currentModelId: modelId };
+      if (this.sessionHasActivity) {
+        await this.persistCurrentSession();
+      }
     }
+  }
+
+  async setEffort(effortValue: string): Promise<AcpConfigOption[]> {
+    if (!this.acp || !this.sessionId || !this.sessionInfo) {
+      throw new Error("No active ACP session");
+    }
+    const effortOpt = findEffortOption(this.sessionInfo.configOptions);
+    if (!effortOpt) {
+      throw new Error("Current model does not expose a configurable effort / thinking level.");
+    }
+    return await this.setConfigOption(effortOpt.id, effortValue);
   }
 
   async sendMessage(
@@ -255,10 +549,22 @@ export class RemoteAgentProxy {
       await this.openSession();
     }
 
-    return await this.acp.prompt(this.sessionId!, text, {
+    this.sessionHasActivity = true;
+    if (this.sessionInfo && !this.sessionInfo.title && !this.sessionTitleFromAgent) {
+      const fallback = deriveFallbackTitle(text);
+      if (fallback) {
+        this.sessionInfo = { ...this.sessionInfo, title: fallback };
+      }
+    }
+    await this.persistCurrentSession();
+
+    const result = await this.acp.prompt(this.sessionId!, text, {
       onUpdate: options.onUpdate,
       timeoutMs: options.timeoutMs,
     });
+
+    await this.persistCurrentSession();
+    return result;
   }
 
   async cancelTurn(): Promise<void> {
@@ -271,6 +577,9 @@ export class RemoteAgentProxy {
     this.started = false;
     this.sessionId = null;
     this.sessionInfo = null;
+    this.sessionHasActivity = false;
+    this.sessionTitleFromAgent = false;
+    await this.releaseCurrentLock();
 
     if (this.acp) {
       await this.acp.close();
@@ -282,5 +591,109 @@ export class RemoteAgentProxy {
     }
     await this.httpProxy.close();
     await this.hub.close();
+  }
+
+  private getRemoteHostLabel(): string {
+    return this.config.ssh.localMode ? "localhost" : (this.config.ssh.host ?? "");
+  }
+
+  private async handleInternalUpdate(params: Record<string, unknown>): Promise<void> {
+    const update = params.update;
+    if (update && typeof update === "object" && !Array.isArray(update)) {
+      const u = update as Record<string, unknown>;
+      const kind = typeof u.sessionUpdate === "string" ? u.sessionUpdate : "";
+      const updateSid = typeof params.sessionId === "string" ? params.sessionId : this.sessionId;
+
+      if (kind === "session_info_update" && typeof u.title === "string") {
+        const title = u.title.trim();
+        if (title) {
+          if (this.loadingSessionId && updateSid === this.loadingSessionId) {
+            this.loadingSessionTitle = title;
+          }
+          if (this.sessionInfo && (!updateSid || updateSid === this.sessionInfo.sessionId)) {
+            this.sessionTitleFromAgent = true;
+            this.sessionHasActivity = true;
+            this.sessionInfo = { ...this.sessionInfo, title };
+            await this.persistCurrentSession();
+          }
+        }
+      } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
+        const parsed = parseAcpConfigOptions(u.configOptions);
+        if (
+          parsed.length > 0 &&
+          this.sessionInfo &&
+          (!updateSid || updateSid === this.sessionInfo.sessionId)
+        ) {
+          const modelOpt = findModelOption(parsed);
+          this.sessionInfo = {
+            ...this.sessionInfo,
+            configOptions: parsed,
+            currentModelId: modelOpt?.currentValue || this.sessionInfo.currentModelId,
+          };
+          if (this.sessionHasActivity) {
+            await this.persistCurrentSession();
+          }
+        }
+      }
+    }
+
+    if (this.updateCallback) {
+      await this.updateCallback(params);
+    }
+  }
+
+  private async acquireLockFor(sessionId: string): Promise<void> {
+    if (!this.sessionHistory?.acquireLock) {
+      this.lockedSessionId = sessionId;
+      return;
+    }
+    const ok = await this.sessionHistory.acquireLock(sessionId);
+    if (!ok) {
+      throw new SessionLockedError(sessionId);
+    }
+    this.lockedSessionId = sessionId;
+  }
+
+  private async releaseCurrentLock(): Promise<void> {
+    const prev = this.lockedSessionId;
+    this.lockedSessionId = null;
+    if (prev && this.sessionHistory?.releaseLock) {
+      await Promise.resolve(this.sessionHistory.releaseLock(prev)).catch(() => {});
+    }
+  }
+
+  private async findSavedRecord(sessionId: string): Promise<SessionHistoryRecord | undefined> {
+    if (!this.sessionHistory) return undefined;
+    try {
+      const all = await this.sessionHistory.loadAll();
+      return all.find((r) => r.sessionId === sessionId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async persistCurrentSession(): Promise<void> {
+    if (!this.sessionHistory || !this.sessionInfo || !this.sessionHasActivity) {
+      return;
+    }
+    const modelOpt = findModelOption(this.sessionInfo.configOptions);
+    const effortOpt = findEffortOption(this.sessionInfo.configOptions);
+    const record: SessionHistoryRecord = {
+      sessionId: this.sessionInfo.sessionId,
+      title: this.sessionInfo.title,
+      remoteHost: this.sessionInfo.remoteHost,
+      remoteCwd: this.sessionInfo.remoteCwd,
+      modelId: modelOpt?.currentValue || this.sessionInfo.currentModelId || undefined,
+      effort: effortOpt?.currentValue || undefined,
+      createdAt: this.sessionCreatedAt || Date.now(),
+      updatedAt: Date.now(),
+    };
+    try {
+      await this.sessionHistory.save(record);
+    } catch (err) {
+      this.log(
+        `[SessionHistory] Failed saving session ${record.sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 }

@@ -6,8 +6,47 @@ function send(obj) {
 }
 
 const sessions = new Map();
+const sessionHistory = new Map();
+const sessionConfig = new Map();
 let nextReqId = 1000;
 const pendingReplies = new Map();
+
+function buildConfigOptions(model = "model-default", effort = "high") {
+  const effortChoices =
+    model === "model-fast"
+      ? [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+        ]
+      : [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ];
+  const validEffort = effortChoices.some((c) => c.value === effort) ? effort : effortChoices[0].value;
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: model,
+      options: [
+        { value: "model-default", name: "Default Model" },
+        { value: "model-fast", name: "Fast Model" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: validEffort,
+      options: effortChoices,
+    },
+  ];
+}
 
 function requestPermission(sessionId, title) {
   nextReqId += 1;
@@ -115,7 +154,11 @@ async function handle(msg) {
       id: reqId,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { mcpCapabilities: { http: true } },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { load: {}, resume: {} },
+          mcpCapabilities: { http: true },
+        },
         agentInfo: { name: "dummy-acp-agent", version: "0.1.0" },
       },
     });
@@ -125,6 +168,8 @@ async function handle(msg) {
   if (method === "session/new") {
     const sid = `sess_${randomUUID().slice(0, 8)}`;
     sessions.set(sid, [...(params.mcpServers ?? [])]);
+    sessionHistory.set(sid, { title: "", turns: [] });
+    sessionConfig.set(sid, { model: "model-default", effort: "high" });
     send({
       jsonrpc: "2.0",
       id: reqId,
@@ -138,12 +183,102 @@ async function handle(msg) {
             { modelId: "model-fast", name: "Fast Model" },
           ],
         },
+        configOptions: buildConfigOptions("model-default", "high"),
       },
     });
     return;
   }
 
+  if (method === "session/load" || method === "session/resume") {
+    const sid = params.sessionId;
+    sessions.set(sid, [...(params.mcpServers ?? [])]);
+    const cfg = sessionConfig.get(sid) ?? { model: "model-default", effort: "high" };
+    const hist = sessionHistory.get(sid);
+    if (method === "session/load" && hist) {
+      for (const turn of hist.turns) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: turn.user },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: turn.assistant },
+            },
+          },
+        });
+      }
+      if (hist.title) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "session_info_update",
+              title: hist.title,
+            },
+          },
+        });
+      }
+    }
+    send({
+      jsonrpc: "2.0",
+      id: reqId,
+      result: {
+        sessionId: sid,
+        cwd: params.cwd,
+        models: {
+          currentModelId: cfg.model,
+          availableModels: [
+            { modelId: "model-default", name: "Default Model" },
+            { modelId: "model-fast", name: "Fast Model" },
+          ],
+        },
+        configOptions: buildConfigOptions(cfg.model, cfg.effort),
+      },
+    });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    const sid = params.sessionId;
+    const cfg = sessionConfig.get(sid) ?? { model: "model-default", effort: "high" };
+    if (params.configId === "model") cfg.model = params.value;
+    if (params.configId === "thought_level") cfg.effort = params.value;
+    sessionConfig.set(sid, cfg);
+    const configOptions = buildConfigOptions(cfg.model, cfg.effort);
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions,
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: reqId, result: { configOptions } });
+    return;
+  }
+
   if (method === "session/set_model") {
+    const sid = params.sessionId;
+    const cfg = sessionConfig.get(sid) ?? { model: "model-default", effort: "high" };
+    cfg.model = params.modelId;
+    sessionConfig.set(sid, cfg);
     send({ jsonrpc: "2.0", id: reqId, result: { modelId: params.modelId } });
     return;
   }
@@ -208,6 +343,7 @@ async function handle(msg) {
       },
     });
 
+    const assistantText = JSON.stringify(mcpRes);
     send({
       jsonrpc: "2.0",
       method: "session/update",
@@ -215,10 +351,29 @@ async function handle(msg) {
         sessionId: sid,
         update: {
           sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: JSON.stringify(mcpRes) },
+          content: { type: "text", text: assistantText },
         },
       },
     });
+
+    const hist = sessionHistory.get(sid);
+    if (hist) {
+      hist.turns.push({ user: userText, assistant: assistantText });
+      if (cmd.emitTitle) {
+        hist.title = cmd.emitTitle;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "session_info_update",
+              title: cmd.emitTitle,
+            },
+          },
+        });
+      }
+    }
 
     send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
     return;

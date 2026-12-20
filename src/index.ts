@@ -6,9 +6,13 @@ export {
   autoApprovePermission,
   autoDenyPermission,
   extractUpdateText,
+  parseAcpConfigOptions,
+  type AcpConfigOption,
+  type AcpConfigOptionChoice,
   type AcpMcpServerHttp,
   type AcpModelInfo,
   type AcpNewSessionResult,
+  type AcpSessionResult,
   type DisconnectCallback,
   type PermissionCallback,
   type TurnResult,
@@ -48,7 +52,11 @@ export {
 } from "./mcp-hub.js";
 export {
   RemoteAgentProxy,
+  SessionLockedError,
   type RemoteAgentProxyOptions,
+  type SessionHistoryListItem,
+  type SessionHistoryRecord,
+  type SessionHistoryStorageCallbacks,
   type SessionInfo,
 } from "./proxy.js";
 export {

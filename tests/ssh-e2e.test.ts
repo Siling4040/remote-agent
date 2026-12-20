@@ -7,7 +7,11 @@ import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { parseProxyConfig, type ProxyConfig } from "../src/config.js";
-import { RemoteAgentProxy } from "../src/proxy.js";
+import {
+  RemoteAgentProxy,
+  SessionLockedError,
+  type SessionHistoryRecord,
+} from "../src/proxy.js";
 import { SshSharedTransport, SshTransportError } from "../src/ssh-transport.js";
 
 const execFileAsync = promisify(execFile);
@@ -236,6 +240,108 @@ describe("Shared SSH TCP transport & End-to-End turns", () => {
     } finally {
       await proxy.close();
     }
+  });
+
+  it("tracks session history via registered callbacks, switches model/effort, enforces locks, and resumes sessions", async () => {
+    const cfg = makeConfig({ multiplexMode: "single-process", aggregate: false, autoApprove: true });
+    const store = new Map<string, SessionHistoryRecord>();
+    const locks = new Map<string, string>(); // sessionId -> ownerId
+
+    const makeCallbacks = (ownerId: string) => ({
+      save: (rec: SessionHistoryRecord) => {
+        store.set(rec.sessionId, { ...rec });
+      },
+      loadAll: () => Array.from(store.values()),
+      acquireLock: (sid: string) => {
+        const current = locks.get(sid);
+        if (current && current !== ownerId) return false;
+        locks.set(sid, ownerId);
+        return true;
+      },
+      releaseLock: (sid: string) => {
+        if (locks.get(sid) === ownerId) locks.delete(sid);
+      },
+      isLocked: (sid: string) => {
+        const current = locks.get(sid);
+        return Boolean(current && current !== ownerId);
+      },
+    });
+
+    const replayedUpdates: Array<Record<string, unknown>> = [];
+    const proxyA = new RemoteAgentProxy(cfg, {
+      updateCallback: (params) => {
+        replayedUpdates.push(params);
+      },
+    });
+    proxyA.registerSessionHistoryStorage(makeCallbacks("window-A"));
+
+    await proxyA.start();
+    try {
+      const info1 = await proxyA.openSessionWithInfo();
+      expect(locks.get(info1.sessionId)).toBe("window-A");
+      expect(info1.configOptions.some((c) => c.id === "thought_level")).toBe(true);
+
+      // Effort switch
+      const updatedOpts = await proxyA.setEffort("medium");
+      expect(updatedOpts.find((c) => c.id === "thought_level")?.currentValue).toBe("medium");
+
+      // Model switch via configOptions updates available effort choices too
+      await proxyA.setModel("model-fast");
+      expect(proxyA.sessionInfo?.currentModelId).toBe("model-fast");
+      expect(
+        proxyA.sessionInfo?.configOptions
+          .find((c) => c.id === "thought_level")
+          ?.options.map((o) => o.value),
+      ).toEqual(["low", "medium"]);
+
+      // Prompt triggers history save and session_info_update title update
+      await proxyA.sendMessage(
+        JSON.stringify({
+          server: "host_a_tools",
+          tool: "add",
+          args: { a: 2, b: 3 },
+          emitTitle: "Browser Math Session",
+        }),
+      );
+      expect(proxyA.sessionInfo?.title).toBe("Browser Math Session");
+      expect(store.get(info1.sessionId)?.title).toBe("Browser Math Session");
+
+      // Another window sees session 1 as locked and cannot resume it
+      const proxyB = new RemoteAgentProxy(cfg, {
+        sessionHistory: makeCallbacks("window-B"),
+      });
+      await proxyB.start();
+      try {
+        const listFromB = await proxyB.listSavedSessions();
+        expect(listFromB).toHaveLength(1);
+        expect(listFromB[0]?.locked).toBe(true);
+        await expect(proxyB.resumeSession(info1.sessionId)).rejects.toThrow(SessionLockedError);
+      } finally {
+        await proxyB.close();
+      }
+
+      // Opening a second session on proxyA releases the lock on session 1
+      const info2 = await proxyA.openSessionWithInfo();
+      expect(locks.has(info1.sessionId)).toBe(false);
+      expect(locks.get(info2.sessionId)).toBe("window-A");
+
+      // Resuming session 1 on proxyA replays history and restores title + lock
+      replayedUpdates.length = 0;
+      const resumed = await proxyA.resumeSession(info1.sessionId);
+      expect(resumed.sessionId).toBe(info1.sessionId);
+      expect(resumed.title).toBe("Browser Math Session");
+      expect(locks.get(info1.sessionId)).toBe("window-A");
+      expect(locks.has(info2.sessionId)).toBe(false);
+      expect(
+        replayedUpdates.some(
+          (u) => (u.update as Record<string, unknown>)?.sessionUpdate === "user_message_chunk",
+        ),
+      ).toBe(true);
+    } finally {
+      await proxyA.close();
+    }
+    // Closing proxy releases all locks
+    expect(locks.size).toBe(0);
   });
 
   it("runs compiled CLI list-tools and prompt --json end-to-end", async () => {

@@ -51,11 +51,60 @@ export interface AcpModelInfo {
   name: string;
 }
 
+export interface AcpConfigOptionChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  type: string;
+  currentValue: string;
+  options: AcpConfigOptionChoice[];
+}
+
 export interface AcpNewSessionResult {
   sessionId: string;
   availableModels: AcpModelInfo[];
   currentModelId: string;
+  configOptions: AcpConfigOption[];
   raw: Record<string, unknown>;
+}
+
+export type AcpSessionResult = AcpNewSessionResult;
+
+export function parseAcpConfigOptions(raw: unknown): AcpConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AcpConfigOption[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.id !== "string" || !obj.id) continue;
+    const rawOpts = Array.isArray(obj.options) ? obj.options : [];
+    const options: AcpConfigOptionChoice[] = [];
+    for (const opt of rawOpts) {
+      if (!opt || typeof opt !== "object" || Array.isArray(opt)) continue;
+      const o = opt as Record<string, unknown>;
+      if (typeof o.value !== "string") continue;
+      options.push({
+        value: o.value,
+        name: typeof o.name === "string" ? o.name : o.value,
+        ...(typeof o.description === "string" ? { description: o.description } : {}),
+      });
+    }
+    out.push({
+      id: obj.id,
+      name: typeof obj.name === "string" ? obj.name : obj.id,
+      ...(typeof obj.category === "string" ? { category: obj.category } : {}),
+      type: typeof obj.type === "string" ? obj.type : "select",
+      currentValue: typeof obj.currentValue === "string" ? obj.currentValue : "",
+      options,
+    });
+  }
+  return out;
 }
 
 export interface TurnResult {
@@ -211,6 +260,20 @@ export class AcpClient {
     return Boolean(mcpCaps.http);
   }
 
+  get supportsLoadSession(): boolean {
+    if (!this.initResult) return false;
+    const caps = (this.initResult.agentCapabilities ?? {}) as Record<string, unknown>;
+    const sessionCaps = (caps.sessionCapabilities ?? caps.session_capabilities ?? {}) as Record<string, unknown>;
+    return Boolean(caps.loadSession || caps.load_session || sessionCaps.load);
+  }
+
+  get supportsResumeSession(): boolean {
+    if (!this.initResult) return false;
+    const caps = (this.initResult.agentCapabilities ?? {}) as Record<string, unknown>;
+    const sessionCaps = (caps.sessionCapabilities ?? caps.session_capabilities ?? {}) as Record<string, unknown>;
+    return Boolean(sessionCaps.resume);
+  }
+
   async attachAndInitialize(channel: SpawnedAcpChannel): Promise<Record<string, unknown>> {
     if (this.proc) {
       return this.initResult!;
@@ -308,9 +371,133 @@ export class AcpClient {
       this.agentConfig.initTimeoutMs,
     );
 
-    const sessionId = typeof res.sessionId === "string" ? res.sessionId : "";
+    const parsed = this.parseSessionResponse(res, undefined);
+    let currentModelId = parsed.currentModelId;
+    let configOptions = parsed.configOptions;
+
+    const targetModel = options.preferredModel ?? this.agentConfig.model;
+    if (targetModel && targetModel !== currentModelId) {
+      const modelConfig = configOptions.find(
+        (c) =>
+          (c.id === "model" || c.category === "model") &&
+          c.options.some((o) => o.value === targetModel),
+      );
+      try {
+        if (modelConfig) {
+          const updated = await this.setConfigOption(parsed.sessionId, modelConfig.id, targetModel);
+          if (updated.length > 0) configOptions = updated;
+          currentModelId = targetModel;
+        } else {
+          await this.setModel(parsed.sessionId, targetModel);
+          currentModelId = targetModel;
+        }
+      } catch (err) {
+        this.log(
+          `[ACP] Could not set model "${targetModel}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    this.log(`[ACP] Session ready: ${parsed.sessionId}`);
+    return {
+      sessionId: parsed.sessionId,
+      availableModels: parsed.availableModels,
+      currentModelId,
+      configOptions,
+      raw: res,
+    };
+  }
+
+  async loadSession(options: {
+    sessionId: string;
+    cwd?: string;
+    mcpServers?: AcpMcpServerHttp[];
+    onUpdate?: UpdateCallback;
+  }): Promise<AcpNewSessionResult> {
+    const cwd = options.cwd || this.agentConfig.remoteCwd || this.detectedRemoteHome || ".";
+    const mcpServers = options.mcpServers ?? [];
+    this.log(
+      `[ACP] Loading session ${options.sessionId} (cwd=${cwd}, mcpServers=${mcpServers.map((s) => s.name).join(",")})`,
+    );
+
+    const prevTurnCb = this.turnUpdateCallback;
+    if (options.onUpdate) {
+      this.turnUpdateCallback = async (params) => {
+        if (params.sessionId && params.sessionId !== options.sessionId) return;
+        await options.onUpdate!(params);
+      };
+    }
+
+    let res: Record<string, unknown>;
+    try {
+      res = await this.request(
+        "session/load",
+        { sessionId: options.sessionId, cwd, mcpServers },
+        this.agentConfig.initTimeoutMs,
+      );
+    } finally {
+      if (options.onUpdate) {
+        this.turnUpdateCallback = prevTurnCb;
+      }
+    }
+
+    const parsed = this.parseSessionResponse(res, options.sessionId);
+    this.log(`[ACP] Session loaded: ${parsed.sessionId}`);
+    return parsed;
+  }
+
+  async resumeSession(options: {
+    sessionId: string;
+    cwd?: string;
+    mcpServers?: AcpMcpServerHttp[];
+  }): Promise<AcpNewSessionResult> {
+    const cwd = options.cwd || this.agentConfig.remoteCwd || this.detectedRemoteHome || ".";
+    const mcpServers = options.mcpServers ?? [];
+    this.log(
+      `[ACP] Resuming session ${options.sessionId} (cwd=${cwd}, mcpServers=${mcpServers.map((s) => s.name).join(",")})`,
+    );
+
+    const res = await this.request(
+      "session/resume",
+      { sessionId: options.sessionId, cwd, mcpServers },
+      this.agentConfig.initTimeoutMs,
+    );
+
+    const parsed = this.parseSessionResponse(res, options.sessionId);
+    this.log(`[ACP] Session resumed: ${parsed.sessionId}`);
+    return parsed;
+  }
+
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): Promise<AcpConfigOption[]> {
+    const res = await this.request(
+      "session/set_config_option",
+      { sessionId, configId, value },
+      this.agentConfig.initTimeoutMs,
+    );
+    const configOptions = parseAcpConfigOptions(res.configOptions);
+    this.log(`[ACP] Set config option ${configId}=${value}`);
+    return configOptions;
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.request("session/close", { sessionId }, this.agentConfig.initTimeoutMs);
+    this.log(`[ACP] Closed session: ${sessionId}`);
+  }
+
+  private parseSessionResponse(
+    res: Record<string, unknown>,
+    fallbackSessionId: string | undefined,
+  ): AcpNewSessionResult {
+    const sessionId =
+      typeof res.sessionId === "string" && res.sessionId
+        ? res.sessionId
+        : (fallbackSessionId ?? "");
     if (!sessionId) {
-      throw new AcpError(`ACP session/new did not return a valid sessionId: ${JSON.stringify(res)}`);
+      throw new AcpError(`ACP session response did not return a valid sessionId: ${JSON.stringify(res)}`);
     }
 
     const modelsObj = (res.models ?? {}) as Record<string, unknown>;
@@ -323,28 +510,19 @@ export class AcpClient {
         name: typeof m.name === "string" ? m.name : String(m.modelId),
       }));
 
-    let currentModelId =
-      typeof modelsObj.currentModelId === "string"
+    const configOptions = parseAcpConfigOptions(res.configOptions);
+    const modelConfig = configOptions.find((c) => c.id === "model" || c.category === "model");
+
+    const currentModelId =
+      typeof modelsObj.currentModelId === "string" && modelsObj.currentModelId
         ? modelsObj.currentModelId
-        : (availableModels[0]?.modelId ?? "");
+        : (modelConfig?.currentValue || availableModels[0]?.modelId || "");
 
-    const targetModel = options.preferredModel ?? this.agentConfig.model;
-    if (targetModel && targetModel !== currentModelId) {
-      try {
-        await this.setModel(sessionId, targetModel);
-        currentModelId = targetModel;
-      } catch (err) {
-        this.log(
-          `[ACP] Could not set model "${targetModel}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-
-    this.log(`[ACP] Session ready: ${sessionId}`);
     return {
       sessionId,
       availableModels,
       currentModelId,
+      configOptions,
       raw: res,
     };
   }
