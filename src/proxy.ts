@@ -1,6 +1,7 @@
 import {
   AcpClient,
   parseAcpConfigOptions,
+  resolveModelConfigValue,
   type AcpConfigOption,
   type AcpMcpServerHttp,
   type AcpModelInfo,
@@ -286,7 +287,8 @@ export class RemoteAgentProxy {
       throw new Error("Shared SSH transport is no longer alive");
     }
 
-    await this.releaseCurrentLock();
+    const previousSessionId = this.sessionId;
+    const previousLocked = this.lockedSessionId;
 
     const resolvedCwd =
       options.cwd?.trim() ||
@@ -303,6 +305,13 @@ export class RemoteAgentProxy {
     });
 
     await this.acquireLockFor(res.sessionId);
+
+    if (previousSessionId && previousSessionId !== res.sessionId) {
+      await this.closeRemoteSessionQuietly(previousSessionId);
+    }
+    if (previousLocked && previousLocked !== res.sessionId && this.sessionHistory?.releaseLock) {
+      await Promise.resolve(this.sessionHistory.releaseLock(previousLocked)).catch(() => {});
+    }
 
     const now = Date.now();
     this.sessionCreatedAt = now;
@@ -351,6 +360,15 @@ export class RemoteAgentProxy {
       throw new Error("Session ID must not be empty");
     }
 
+    const wantReplay = options.replayHistory !== false;
+    if (
+      this.sessionId === trimmedId &&
+      this.sessionInfo &&
+      !(wantReplay && this.acp.supportsLoadSession)
+    ) {
+      return this.sessionInfo;
+    }
+
     const alreadyOwned = this.lockedSessionId === trimmedId;
     if (!alreadyOwned && this.sessionHistory?.acquireLock) {
       const ok = await this.sessionHistory.acquireLock(trimmedId);
@@ -359,6 +377,7 @@ export class RemoteAgentProxy {
       }
     }
 
+    const previousSessionId = this.sessionId;
     const previousLocked = this.lockedSessionId;
     const savedRecord = await this.findSavedRecord(trimmedId);
     const resolvedCwd =
@@ -370,7 +389,6 @@ export class RemoteAgentProxy {
       (this.config.ssh.localMode ? process.cwd() : "/");
 
     const mcpServers = this.buildAcpMcpServers();
-    const wantReplay = options.replayHistory !== false;
 
     this.loadingSessionId = trimmedId;
     this.loadingSessionTitle = null;
@@ -413,6 +431,9 @@ export class RemoteAgentProxy {
     this.loadingSessionId = null;
     this.loadingSessionTitle = null;
 
+    if (previousSessionId && previousSessionId !== res.sessionId) {
+      await this.closeRemoteSessionQuietly(previousSessionId);
+    }
     if (previousLocked && previousLocked !== res.sessionId && this.sessionHistory?.releaseLock) {
       await Promise.resolve(this.sessionHistory.releaseLock(previousLocked)).catch(() => {});
     }
@@ -490,6 +511,10 @@ export class RemoteAgentProxy {
       this.sessionInfo = {
         ...this.sessionInfo,
         configOptions: nextConfigOptions,
+        availableModels:
+          modelOpt && modelOpt.options.length > 0
+            ? modelOpt.options.map((o) => ({ modelId: o.value, name: o.name }))
+            : this.sessionInfo.availableModels,
         currentModelId: modelOpt?.currentValue || this.sessionInfo.currentModelId,
       };
       if (this.sessionHasActivity) {
@@ -506,8 +531,9 @@ export class RemoteAgentProxy {
     const modelOpt = this.sessionInfo
       ? findModelOption(this.sessionInfo.configOptions)
       : undefined;
-    if (modelOpt && modelOpt.options.some((o) => o.value === modelId)) {
-      await this.setConfigOption(modelOpt.id, modelId);
+    if (modelOpt) {
+      const resolvedValue = resolveModelConfigValue(modelOpt, modelId) ?? modelId;
+      await this.setConfigOption(modelOpt.id, resolvedValue);
       return;
     }
 
@@ -575,11 +601,16 @@ export class RemoteAgentProxy {
   }
 
   async close(): Promise<void> {
+    const prevSessionId = this.sessionId;
     this.started = false;
     this.sessionId = null;
     this.sessionInfo = null;
     this.sessionHasActivity = false;
     this.sessionTitleFromAgent = false;
+
+    if (prevSessionId) {
+      await this.closeRemoteSessionQuietly(prevSessionId);
+    }
     await this.releaseCurrentLock();
 
     if (this.acp) {
@@ -592,6 +623,19 @@ export class RemoteAgentProxy {
     }
     await this.httpProxy.close();
     await this.hub.close();
+  }
+
+  private async closeRemoteSessionQuietly(sessionId: string): Promise<void> {
+    if (!this.acp?.isConnected || !this.acp.supportsCloseSession) {
+      return;
+    }
+    try {
+      await this.acp.closeSession(sessionId);
+    } catch (err) {
+      this.log(
+        `[ACP] Ignoring error closing session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private getRemoteHostLabel(): string {
@@ -629,6 +673,10 @@ export class RemoteAgentProxy {
           this.sessionInfo = {
             ...this.sessionInfo,
             configOptions: parsed,
+            availableModels:
+              modelOpt && modelOpt.options.length > 0
+                ? modelOpt.options.map((o) => ({ modelId: o.value, name: o.name }))
+                : this.sessionInfo.availableModels,
             currentModelId: modelOpt?.currentValue || this.sessionInfo.currentModelId,
           };
           if (this.sessionHasActivity) {

@@ -1,5 +1,19 @@
+import {
+  client as createAcpClientApp,
+  methods,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  RequestError,
+  type ClientConnection,
+  type InitializeResponse,
+  type McpServer,
+  type RequestPermissionResponse,
+  type SendRequestOptions,
+} from "@agentclientprotocol/sdk";
 import type { ChildProcess } from "node:child_process";
+import { posix as posixPath, win32 as win32Path } from "node:path";
 import { createInterface } from "node:readline";
+import { Readable, Writable } from "node:stream";
 import type { AgentConfig } from "./config.js";
 import { terminateProcess, type LogCallback, type SpawnedAcpChannel } from "./ssh-transport.js";
 
@@ -55,6 +69,8 @@ export interface AcpConfigOptionChoice {
   value: string;
   name: string;
   description?: string;
+  group?: string;
+  groupName?: string;
 }
 
 export interface AcpConfigOption {
@@ -76,6 +92,31 @@ export interface AcpNewSessionResult {
 
 export type AcpSessionResult = AcpNewSessionResult;
 
+function isAbsolutePath(value: string): boolean {
+  return posixPath.isAbsolute(value) || win32Path.isAbsolute(value);
+}
+
+function parseSelectOption(
+  item: unknown,
+  groupMeta?: { group?: string; groupName?: string },
+): AcpConfigOptionChoice | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const o = item as Record<string, unknown>;
+  if (typeof o.value !== "string") return null;
+  return {
+    value: o.value,
+    name: typeof o.name === "string" ? o.name : o.value,
+    ...(typeof o.description === "string" ? { description: o.description } : {}),
+    ...(groupMeta?.group ? { group: groupMeta.group } : {}),
+    ...(groupMeta?.groupName ? { groupName: groupMeta.groupName } : {}),
+  };
+}
+
+/**
+ * Parse ACP v1 `configOptions` into flat choice lists, supporting both
+ * ungrouped (`SessionConfigSelectOption[]`) and grouped (`SessionConfigSelectGroup[]`)
+ * select options.
+ */
 export function parseAcpConfigOptions(raw: unknown): AcpConfigOption[] {
   if (!Array.isArray(raw)) return [];
   const out: AcpConfigOption[] = [];
@@ -88,23 +129,76 @@ export function parseAcpConfigOptions(raw: unknown): AcpConfigOption[] {
     for (const opt of rawOpts) {
       if (!opt || typeof opt !== "object" || Array.isArray(opt)) continue;
       const o = opt as Record<string, unknown>;
-      if (typeof o.value !== "string") continue;
-      options.push({
-        value: o.value,
-        name: typeof o.name === "string" ? o.name : o.value,
-        ...(typeof o.description === "string" ? { description: o.description } : {}),
-      });
+      if (typeof o.value === "string") {
+        const parsed = parseSelectOption(o);
+        if (parsed) options.push(parsed);
+      } else if (Array.isArray(o.options)) {
+        const group =
+          typeof o.group === "string"
+            ? o.group
+            : typeof o.groupId === "string"
+              ? o.groupId
+              : undefined;
+        const groupName = typeof o.name === "string" ? o.name : group;
+        for (const sub of o.options) {
+          const parsed = parseSelectOption(sub, { group, groupName });
+          if (parsed) options.push(parsed);
+        }
+      }
     }
+    const currentValue =
+      typeof obj.currentValue === "string"
+        ? obj.currentValue
+        : typeof obj.currentValue === "boolean"
+          ? String(obj.currentValue)
+          : "";
     out.push({
       id: obj.id,
       name: typeof obj.name === "string" ? obj.name : obj.id,
       ...(typeof obj.category === "string" ? { category: obj.category } : {}),
       type: typeof obj.type === "string" ? obj.type : "select",
-      currentValue: typeof obj.currentValue === "string" ? obj.currentValue : "",
+      currentValue,
       options,
     });
   }
   return out;
+}
+
+/**
+ * Resolve a user-supplied model identifier against a `model` config option's choices.
+ * Matches exact option `value` first, then unique matches by option `name`,
+ * or by opaque JSON `[provider, model]` tuple element.
+ */
+export function resolveModelConfigValue(
+  modelConfig: AcpConfigOption,
+  targetModel: string,
+): string | undefined {
+  const exact = modelConfig.options.find((o) => o.value === targetModel);
+  if (exact) return exact.value;
+
+  const byName = modelConfig.options.filter((o) => o.name === targetModel);
+  if (byName.length === 1) return byName[0]!.value;
+
+  const byTuple = modelConfig.options.filter((o) => {
+    if (!o.value.startsWith("[")) return false;
+    try {
+      const parsed: unknown = JSON.parse(o.value);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[0] === "string" &&
+        typeof parsed[1] === "string"
+      ) {
+        return parsed[1] === targetModel || `${parsed[0]}/${parsed[1]}` === targetModel;
+      }
+    } catch {
+      // ignore non-JSON opaque values
+    }
+    return false;
+  });
+  if (byTuple.length === 1) return byTuple[0]!.value;
+
+  return undefined;
 }
 
 export interface TurnResult {
@@ -152,7 +246,7 @@ export function extractUpdateText(update: Record<string, unknown>): {
   return { kind, text };
 }
 
-export function autoApprovePermission(params: Record<string, unknown>): Record<string, unknown> {
+export function autoApprovePermission(params: Record<string, unknown>): RequestPermissionResponse {
   const options = Array.isArray(params.options)
     ? (params.options as Array<Record<string, unknown>>)
     : [];
@@ -175,7 +269,7 @@ export function autoApprovePermission(params: Record<string, unknown>): Record<s
   return { outcome: { outcome: "cancelled" } };
 }
 
-export function autoDenyPermission(params: Record<string, unknown>): Record<string, unknown> {
+export function autoDenyPermission(params: Record<string, unknown>): RequestPermissionResponse {
   const options = Array.isArray(params.options)
     ? (params.options as Array<Record<string, unknown>>)
     : [];
@@ -192,18 +286,23 @@ export function autoDenyPermission(params: Record<string, unknown>): Record<stri
   return { outcome: { outcome: "cancelled" } };
 }
 
-interface PendingRequest {
-  resolve: (value: Record<string, unknown>) => void;
-  reject: (err: Error) => void;
-  timer: NodeJS.Timeout;
+function normalizePermissionResponse(raw: Record<string, unknown>): RequestPermissionResponse {
+  const outcome = raw.outcome;
+  if (outcome && typeof outcome === "object" && !Array.isArray(outcome)) {
+    const o = outcome as Record<string, unknown>;
+    if (o.outcome === "selected" && typeof o.optionId === "string" && o.optionId) {
+      return { outcome: { outcome: "selected", optionId: o.optionId } };
+    }
+  }
+  return { outcome: { outcome: "cancelled" } };
 }
 
 /**
- * ACP (Agent Client Protocol) JSON-RPC 2.0 client over stdio
+ * ACP (Agent Client Protocol) v1 client over stdio using `@agentclientprotocol/sdk`
  * (running on the shared SSH TCP connection to Host B).
  */
 export class AcpClient {
-  initResult: Record<string, unknown> | null = null;
+  initResult: (InitializeResponse & Record<string, unknown>) | null = null;
 
   private readonly agentConfig: AgentConfig;
   private readonly permissionCallback?: PermissionCallback;
@@ -212,14 +311,15 @@ export class AcpClient {
   private readonly log: LogCallback;
 
   private proc: ChildProcess | null = null;
+  private connection: ClientConnection | null = null;
   private ownsSharedConnection = false;
   private externalStderrTail?: () => string[];
   private detectedRemoteHome = "";
   private closing = false;
-  private nextId = 0;
-  private readonly pending = new Map<number, PendingRequest>();
+  private disconnectNotified = false;
   private readonly stderrTail: string[] = [];
   private turnUpdateCallback: UpdateCallback | null = null;
+  private updateQueue: Promise<void> = Promise.resolve();
 
   constructor(
     agentConfig: AgentConfig,
@@ -238,7 +338,13 @@ export class AcpClient {
   }
 
   get isConnected(): boolean {
-    return this.proc !== null && this.proc.exitCode === null && !this.proc.killed;
+    return (
+      this.proc !== null &&
+      this.proc.exitCode === null &&
+      !this.proc.killed &&
+      this.connection !== null &&
+      !this.connection.signal.aborted
+    );
   }
 
   get remoteHome(): string {
@@ -274,9 +380,16 @@ export class AcpClient {
     return Boolean(sessionCaps.resume);
   }
 
+  get supportsCloseSession(): boolean {
+    if (!this.initResult) return false;
+    const caps = (this.initResult.agentCapabilities ?? {}) as Record<string, unknown>;
+    const sessionCaps = (caps.sessionCapabilities ?? caps.session_capabilities ?? {}) as Record<string, unknown>;
+    return Boolean(sessionCaps.close);
+  }
+
   async attachAndInitialize(channel: SpawnedAcpChannel): Promise<Record<string, unknown>> {
-    if (this.proc) {
-      return this.initResult!;
+    if (this.proc && this.connection && this.initResult) {
+      return this.initResult;
     }
     const proc = channel.process;
     if (!proc.stdin || !proc.stdout) {
@@ -284,11 +397,16 @@ export class AcpClient {
     }
 
     this.closing = false;
+    this.disconnectNotified = false;
     this.proc = proc;
     this.ownsSharedConnection = channel.ownsSharedConnection;
     this.externalStderrTail = channel.getStderrTail;
     this.stderrTail.length = 0;
     this.detectedRemoteHome = "";
+    this.updateQueue = Promise.resolve();
+
+    // Prevent unhandled 'error' events (e.g. EPIPE) if the subprocess exits mid-write.
+    proc.stdin.on("error", () => {});
 
     if (proc.stderr && !this.ownsSharedConnection) {
       const errRl = createInterface({ input: proc.stderr, crlfDelay: Infinity });
@@ -305,49 +423,85 @@ export class AcpClient {
       });
     }
 
-    const outRl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    outRl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        this.log(`[ACP stdout non-JSON] ${trimmed.slice(0, 200)}`);
-        return;
-      }
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        void this.handleIncoming(parsed as Record<string, unknown>);
-      }
-    });
+    const app = createAcpClientApp({ name: "remote-agent" })
+      .onNotification(methods.client.session.update, ({ params }) => {
+        const rawParams = params as unknown as Record<string, unknown>;
+        this.updateQueue = this.updateQueue
+          .then(async () => {
+            if (this.turnUpdateCallback) await this.turnUpdateCallback(rawParams);
+            if (this.globalUpdateCallback) await this.globalUpdateCallback(rawParams);
+          })
+          .catch((err) => {
+            this.log(
+              `[ACP] Update handler error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+      })
+      .onRequest(methods.client.session.requestPermission, async ({ params }) => {
+        const rawParams = params as unknown as Record<string, unknown>;
+        try {
+          if (this.permissionCallback) {
+            return normalizePermissionResponse(await this.permissionCallback(rawParams));
+          }
+          return this.agentConfig.autoApprove
+            ? autoApprovePermission(rawParams)
+            : autoDenyPermission(rawParams);
+        } catch {
+          return { outcome: { outcome: "cancelled" } };
+        }
+      })
+      .onRequest("*", ({ method }) => {
+        this.log(`[ACP] Unhandled agent request: ${method}`);
+        throw RequestError.methodNotFound(method);
+      });
+
+    const stream = ndJsonStream(
+      Writable.toWeb(proc.stdin) as unknown as WritableStream<Uint8Array>,
+      Readable.toWeb(proc.stdout) as unknown as ReadableStream<Uint8Array>,
+    );
+    const connection = app.connect(stream);
+    this.connection = connection;
+
+    const notifyDisconnect = (reason: string) => {
+      if (this.closing || this.disconnectNotified) return;
+      this.disconnectNotified = true;
+      const tail = this.getTail().slice(-6).join(" | ");
+      this.disconnectCallback?.(tail ? `${reason}: ${tail}` : reason);
+    };
 
     proc.once("exit", (code, signal) => {
       const reason = `ACP process exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-      this.failPending(reason);
-      if (!this.closing) {
-        const tail = this.getTail().slice(-6).join(" | ");
-        this.disconnectCallback?.(tail ? `${reason}: ${tail}` : reason);
-      }
+      connection.close(new AcpConnectionError(reason));
+      notifyDisconnect(reason);
     });
     proc.once("error", (err) => {
       const reason = `ACP process error: ${err.message}`;
-      this.failPending(reason);
+      connection.close(new AcpConnectionError(reason));
+      notifyDisconnect(reason);
+    });
+    void connection.closed.then(() => {
       if (!this.closing) {
-        this.disconnectCallback?.(reason);
+        notifyDisconnect("ACP connection closed");
       }
     });
 
     try {
       this.log("[ACP] Sending initialize...");
-      this.initResult = await this.request(
-        "initialize",
-        {
-          protocolVersion: 1,
-          clientCapabilities: {},
-          clientInfo: { name: "remote-agent", version: "0.1.0" },
-        },
+      const initRes = await this.sendSdkRequest(
+        methods.agent.initialize,
+        (opts) =>
+          connection.agent.request(
+            methods.agent.initialize,
+            {
+              protocolVersion: PROTOCOL_VERSION,
+              clientCapabilities: {},
+              clientInfo: { name: "remote-agent", version: "0.1.0" },
+            },
+            opts,
+          ),
         this.agentConfig.initTimeoutMs,
       );
+      this.initResult = initRes as InitializeResponse & Record<string, unknown>;
       this.log(`[ACP] Initialized: ${this.agentInfo.name} ${this.agentInfo.version}`.trim());
       return this.initResult;
     } catch (err) {
@@ -356,20 +510,38 @@ export class AcpClient {
     }
   }
 
+  private resolveSessionCwd(cwd?: string): string {
+    const candidate = (cwd || this.agentConfig.remoteCwd || this.detectedRemoteHome).trim();
+    if (!candidate) {
+      throw new AcpError(
+        "ACP session requires an absolute cwd (none provided and remote $HOME was not detected)",
+      );
+    }
+    if (!isAbsolutePath(candidate)) {
+      throw new AcpError(`ACP session cwd must be an absolute path: ${candidate}`);
+    }
+    return candidate;
+  }
+
   async newSession(options: {
     cwd?: string;
     mcpServers?: AcpMcpServerHttp[];
     preferredModel?: string;
   } = {}): Promise<AcpNewSessionResult> {
-    const cwd = options.cwd || this.agentConfig.remoteCwd || this.detectedRemoteHome || ".";
-    const mcpServers = options.mcpServers ?? [];
+    const cwd = this.resolveSessionCwd(options.cwd);
+    const mcpServers: McpServer[] = options.mcpServers ?? [];
     this.log(`[ACP] Creating session (cwd=${cwd}, mcpServers=${mcpServers.map((s) => s.name).join(",")})`);
 
-    const res = await this.request(
-      "session/new",
-      { cwd, mcpServers },
+    const res = (await this.sendSdkRequest(
+      methods.agent.session.new,
+      (opts) =>
+        this.connection!.agent.request(
+          methods.agent.session.new,
+          { cwd, mcpServers },
+          opts,
+        ),
       this.agentConfig.initTimeoutMs,
-    );
+    )) as unknown as Record<string, unknown>;
 
     const parsed = this.parseSessionResponse(res, undefined);
     let currentModelId = parsed.currentModelId;
@@ -377,19 +549,22 @@ export class AcpClient {
 
     const targetModel = options.preferredModel ?? this.agentConfig.model;
     if (targetModel && targetModel !== currentModelId) {
-      const modelConfig = configOptions.find(
-        (c) =>
-          (c.id === "model" || c.category === "model") &&
-          c.options.some((o) => o.value === targetModel),
-      );
+      const modelConfig = configOptions.find((c) => c.id === "model" || c.category === "model");
+      const resolvedValue = modelConfig
+        ? resolveModelConfigValue(modelConfig, targetModel)
+        : undefined;
       try {
-        if (modelConfig) {
-          const updated = await this.setConfigOption(parsed.sessionId, modelConfig.id, targetModel);
-          if (updated.length > 0) configOptions = updated;
-          currentModelId = targetModel;
-        } else {
+        if (modelConfig && resolvedValue !== undefined) {
+          if (resolvedValue !== currentModelId) {
+            const updated = await this.setConfigOption(parsed.sessionId, modelConfig.id, resolvedValue);
+            if (updated.length > 0) configOptions = updated;
+          }
+          currentModelId = resolvedValue;
+        } else if (!modelConfig) {
           await this.setModel(parsed.sessionId, targetModel);
           currentModelId = targetModel;
+        } else {
+          this.log(`[ACP] Model "${targetModel}" not found in advertised configOptions`);
         }
       } catch (err) {
         this.log(
@@ -414,8 +589,8 @@ export class AcpClient {
     mcpServers?: AcpMcpServerHttp[];
     onUpdate?: UpdateCallback;
   }): Promise<AcpNewSessionResult> {
-    const cwd = options.cwd || this.agentConfig.remoteCwd || this.detectedRemoteHome || ".";
-    const mcpServers = options.mcpServers ?? [];
+    const cwd = this.resolveSessionCwd(options.cwd);
+    const mcpServers: McpServer[] = options.mcpServers ?? [];
     this.log(
       `[ACP] Loading session ${options.sessionId} (cwd=${cwd}, mcpServers=${mcpServers.map((s) => s.name).join(",")})`,
     );
@@ -430,11 +605,17 @@ export class AcpClient {
 
     let res: Record<string, unknown>;
     try {
-      res = await this.request(
-        "session/load",
-        { sessionId: options.sessionId, cwd, mcpServers },
+      res = (await this.sendSdkRequest(
+        methods.agent.session.load,
+        (opts) =>
+          this.connection!.agent.request(
+            methods.agent.session.load,
+            { sessionId: options.sessionId, cwd, mcpServers },
+            opts,
+          ),
         this.agentConfig.initTimeoutMs,
-      );
+      )) as unknown as Record<string, unknown>;
+      await this.updateQueue;
     } finally {
       if (options.onUpdate) {
         this.turnUpdateCallback = prevTurnCb;
@@ -451,17 +632,22 @@ export class AcpClient {
     cwd?: string;
     mcpServers?: AcpMcpServerHttp[];
   }): Promise<AcpNewSessionResult> {
-    const cwd = options.cwd || this.agentConfig.remoteCwd || this.detectedRemoteHome || ".";
-    const mcpServers = options.mcpServers ?? [];
+    const cwd = this.resolveSessionCwd(options.cwd);
+    const mcpServers: McpServer[] = options.mcpServers ?? [];
     this.log(
       `[ACP] Resuming session ${options.sessionId} (cwd=${cwd}, mcpServers=${mcpServers.map((s) => s.name).join(",")})`,
     );
 
-    const res = await this.request(
-      "session/resume",
-      { sessionId: options.sessionId, cwd, mcpServers },
+    const res = (await this.sendSdkRequest(
+      methods.agent.session.resume,
+      (opts) =>
+        this.connection!.agent.request(
+          methods.agent.session.resume,
+          { sessionId: options.sessionId, cwd, mcpServers },
+          opts,
+        ),
       this.agentConfig.initTimeoutMs,
-    );
+    )) as unknown as Record<string, unknown>;
 
     const parsed = this.parseSessionResponse(res, options.sessionId);
     this.log(`[ACP] Session resumed: ${parsed.sessionId}`);
@@ -473,9 +659,14 @@ export class AcpClient {
     configId: string,
     value: string,
   ): Promise<AcpConfigOption[]> {
-    const res = await this.request(
-      "session/set_config_option",
-      { sessionId, configId, value },
+    const res = await this.sendSdkRequest(
+      methods.agent.session.setConfigOption,
+      (opts) =>
+        this.connection!.agent.request(
+          methods.agent.session.setConfigOption,
+          { sessionId, configId, value },
+          opts,
+        ),
       this.agentConfig.initTimeoutMs,
     );
     const configOptions = parseAcpConfigOptions(res.configOptions);
@@ -484,7 +675,16 @@ export class AcpClient {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    await this.request("session/close", { sessionId }, this.agentConfig.initTimeoutMs);
+    await this.sendSdkRequest(
+      methods.agent.session.close,
+      (opts) =>
+        this.connection!.agent.request(
+          methods.agent.session.close,
+          { sessionId },
+          opts,
+        ),
+      this.agentConfig.initTimeoutMs,
+    );
     this.log(`[ACP] Closed session: ${sessionId}`);
   }
 
@@ -500,9 +700,12 @@ export class AcpClient {
       throw new AcpError(`ACP session response did not return a valid sessionId: ${JSON.stringify(res)}`);
     }
 
+    const configOptions = parseAcpConfigOptions(res.configOptions);
+    const modelConfig = configOptions.find((c) => c.id === "model" || c.category === "model");
+
     const modelsObj = (res.models ?? {}) as Record<string, unknown>;
     const rawModels = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
-    const availableModels: AcpModelInfo[] = rawModels
+    let availableModels: AcpModelInfo[] = rawModels
       .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
       .filter((m) => typeof m.modelId === "string")
       .map((m) => ({
@@ -510,8 +713,12 @@ export class AcpClient {
         name: typeof m.name === "string" ? m.name : String(m.modelId),
       }));
 
-    const configOptions = parseAcpConfigOptions(res.configOptions);
-    const modelConfig = configOptions.find((c) => c.id === "model" || c.category === "model");
+    if (availableModels.length === 0 && modelConfig && modelConfig.options.length > 0) {
+      availableModels = modelConfig.options.map((o) => ({
+        modelId: o.value,
+        name: o.name,
+      }));
+    }
 
     const currentModelId =
       typeof modelsObj.currentModelId === "string" && modelsObj.currentModelId
@@ -527,6 +734,7 @@ export class AcpClient {
     };
   }
 
+  /** Legacy/unstable fallback for older ACP servers that do not expose a `model` config option. */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     await this.request(
       "session/set_model",
@@ -567,14 +775,20 @@ export class AcpClient {
 
     let rawResult: Record<string, unknown>;
     try {
-      rawResult = await this.request(
-        "session/prompt",
-        {
-          sessionId,
-          prompt: [{ type: "text", text }],
-        },
+      rawResult = (await this.sendSdkRequest(
+        methods.agent.session.prompt,
+        (opts) =>
+          this.connection!.agent.request(
+            methods.agent.session.prompt,
+            {
+              sessionId,
+              prompt: [{ type: "text", text }],
+            },
+            opts,
+          ),
         options.timeoutMs ?? this.agentConfig.turnTimeoutMs,
-      );
+      )) as unknown as Record<string, unknown>;
+      await this.updateQueue;
     } finally {
       this.turnUpdateCallback = null;
     }
@@ -591,140 +805,81 @@ export class AcpClient {
   }
 
   async cancel(sessionId: string): Promise<void> {
-    await this.notify("session/cancel", { sessionId });
+    if (!this.isConnected || !this.connection) return;
+    await this.connection.agent.notify(methods.agent.session.cancel, { sessionId });
   }
 
-  request(
+  async request(
     method: string,
     params?: Record<string, unknown>,
     timeoutMs = 60_000,
   ): Promise<Record<string, unknown>> {
-    if (!this.isConnected) {
-      return Promise.reject(new AcpConnectionError("ACP client is not connected"));
-    }
-
-    this.nextId += 1;
-    const reqId = this.nextId;
-
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(reqId);
-        reject(new AcpError(`ACP request '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-
-      this.pending.set(reqId, { resolve, reject, timer });
-
-      const payload: Record<string, unknown> = {
-        jsonrpc: "2.0",
-        id: reqId,
-        method,
-      };
-      if (params !== undefined) payload.params = params;
-
-      this.sendJson(payload).catch((err) => {
-        const entry = this.pending.get(reqId);
-        if (entry) {
-          clearTimeout(entry.timer);
-          this.pending.delete(reqId);
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
-    });
+    const res = await this.sendSdkRequest(
+      method,
+      (opts) =>
+        this.connection!.agent.request<Record<string, unknown>, Record<string, unknown>>(
+          method,
+          params,
+          opts,
+        ),
+      timeoutMs,
+    );
+    return (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
   }
 
   async notify(method: string, params?: Record<string, unknown>): Promise<void> {
-    if (!this.isConnected) return;
-    const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
-    if (params !== undefined) payload.params = params;
-    await this.sendJson(payload);
+    if (!this.isConnected || !this.connection) return;
+    await this.connection.agent.notify(method, params);
   }
 
-  private sendJson(obj: Record<string, unknown>): Promise<void> {
-    const proc = this.proc;
-    if (!proc || !proc.stdin || proc.stdin.destroyed) {
-      return Promise.reject(new AcpConnectionError("ACP stdin is closed"));
+  private async sendSdkRequest<T>(
+    method: string,
+    call: (options: SendRequestOptions) => Promise<T>,
+    timeoutMs: number,
+  ): Promise<T> {
+    if (!this.isConnected || !this.connection) {
+      throw new AcpConnectionError("ACP client is not connected");
     }
-    const line = `${JSON.stringify(obj)}\n`;
-    return new Promise<void>((resolve, reject) => {
-      proc.stdin!.write(line, "utf8", (err) => {
-        if (err) reject(new AcpConnectionError(`Failed writing ACP stdin: ${err.message}`));
-        else resolve();
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new AcpError(`ACP request '${method}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    try {
+      return await call({
+        cancellationSignal: controller.signal,
+        stopWaitingOnCancel: true,
       });
-    });
-  }
-
-  private async handleIncoming(msg: Record<string, unknown>): Promise<void> {
-    const hasMethod = typeof msg.method === "string";
-    const hasId = msg.id !== undefined && msg.id !== null;
-
-    if (!hasMethod && hasId) {
-      const reqId = Number(msg.id);
-      const entry = this.pending.get(reqId);
-      if (!entry) return;
-      clearTimeout(entry.timer);
-      this.pending.delete(reqId);
-
-      if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error as Record<string, unknown>;
-        entry.reject(
-          new AcpRpcError(
-            Number(errObj.code ?? -32000),
-            String(errObj.message ?? "Unknown ACP error"),
-            errObj.data,
-          ),
-        );
-      } else {
-        entry.resolve((msg.result as Record<string, unknown>) ?? {});
+    } catch (err) {
+      if (timedOut) {
+        throw new AcpError(`ACP request '${method}' timed out after ${timeoutMs}ms`);
       }
-      return;
-    }
-
-    if (hasMethod && !hasId) {
-      if (msg.method === "session/update") {
-        const params = (msg.params as Record<string, unknown>) ?? {};
-        if (this.turnUpdateCallback) await this.turnUpdateCallback(params);
-        if (this.globalUpdateCallback) await this.globalUpdateCallback(params);
+      if (err instanceof AcpError) {
+        throw err;
       }
-      return;
-    }
-
-    if (hasMethod && hasId) {
-      void this.handleAgentRequest(msg);
-    }
-  }
-
-  private async handleAgentRequest(msg: Record<string, unknown>): Promise<void> {
-    const reqId = msg.id;
-    const method = String(msg.method);
-    const params = (msg.params as Record<string, unknown>) ?? {};
-
-    if (method === "session/request_permission") {
-      try {
-        let result: Record<string, unknown>;
-        if (this.permissionCallback) {
-          result = await this.permissionCallback(params);
-        } else if (this.agentConfig.autoApprove) {
-          result = autoApprovePermission(params);
-        } else {
-          result = autoDenyPermission(params);
-        }
-        await this.sendJson({ jsonrpc: "2.0", id: reqId, result });
-      } catch {
-        await this.sendJson({
-          jsonrpc: "2.0",
-          id: reqId,
-          result: { outcome: { outcome: "cancelled" } },
-        });
+      if (err instanceof RequestError) {
+        throw new AcpRpcError(err.code, err.message, err.data);
       }
-      return;
+      if (
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        typeof (err as { code: unknown }).code === "number" &&
+        "message" in err &&
+        typeof (err as { message: unknown }).message === "string"
+      ) {
+        const rpc = err as { code: number; message: string; data?: unknown };
+        throw new AcpRpcError(rpc.code, rpc.message, rpc.data);
+      }
+      const tail = this.getTail();
+      const stderrTxt = tail.length > 0 ? `\nStderr:\n${tail.join("\n")}` : "";
+      const message = err instanceof Error ? err.message : String(err);
+      throw new AcpConnectionError(`ACP request '${method}' failed: ${message}${stderrTxt}`);
+    } finally {
+      clearTimeout(timer);
     }
-
-    this.log(`[ACP] Unhandled agent request: ${method}`);
-    await this.sendJson({
-      jsonrpc: "2.0",
-      id: reqId,
-      error: { code: -32601, message: `Method not supported by client: ${method}` },
-    });
   }
 
   private getTail(): string[] {
@@ -732,32 +887,29 @@ export class AcpClient {
     return this.externalStderrTail ? this.externalStderrTail() : [];
   }
 
-  private failPending(reason: string): void {
-    if (this.pending.size === 0) return;
-    const tail = this.getTail();
-    const stderrTxt = tail.length > 0 ? tail.join("\n") : "(no stderr)";
-    const err = new AcpConnectionError(`${reason}. Stderr:\n${stderrTxt}`);
-    for (const entry of this.pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(err);
-    }
-    this.pending.clear();
-  }
-
   async close(): Promise<void> {
     this.closing = true;
+    const conn = this.connection;
     const proc = this.proc;
+    this.connection = null;
     this.proc = null;
     this.initResult = null;
+
+    if (conn) {
+      try {
+        conn.close(new AcpConnectionError("ACP client closed"));
+      } catch {
+        // ignore
+      }
+    }
 
     if (proc) {
       try {
         proc.stdin?.end();
       } catch {
-        // ignore
+        // ignore (stdin may already be locked/closed by Web WritableStream)
       }
       await terminateProcess(proc);
     }
-    this.failPending("ACP client closed");
   }
 }

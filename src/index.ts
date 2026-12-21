@@ -7,6 +7,7 @@ export {
   autoDenyPermission,
   extractUpdateText,
   parseAcpConfigOptions,
+  resolveModelConfigValue,
   type AcpConfigOption,
   type AcpConfigOptionChoice,
   type AcpMcpServerHttp,
