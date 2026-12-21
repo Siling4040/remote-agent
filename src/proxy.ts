@@ -1,12 +1,14 @@
+import type {
+  McpServer,
+  SessionConfigOption,
+  SessionNotification,
+} from "@agentclientprotocol/sdk";
 import {
   AcpClient,
-  parseAcpConfigOptions,
-  resolveModelConfigValue,
-  type AcpConfigOption,
-  type AcpMcpServerHttp,
-  type AcpModelInfo,
+  flattenSelectOptions,
   type DisconnectCallback,
   type PermissionCallback,
+  type SelectConfigOption,
   type TurnResult,
   type UpdateCallback,
 } from "./acp-client.js";
@@ -83,24 +85,25 @@ export interface SessionInfo {
   remoteCwd: string;
   agentName: string;
   agentVersion: string;
-  availableModels: AcpModelInfo[];
-  currentModelId: string;
-  configOptions: AcpConfigOption[];
+  configOptions: SessionConfigOption[];
 }
 
-function findEffortOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
+function findEffortOption(configOptions: SessionConfigOption[]): SelectConfigOption | undefined {
   return configOptions.find(
-    (opt) =>
-      opt.id === "thought_level" ||
-      opt.category === "thought_level" ||
-      opt.id === "effort" ||
-      opt.id === "reasoning_effort" ||
-      opt.category === "reasoning_effort",
+    (opt): opt is SelectConfigOption =>
+      opt.type === "select" &&
+      (opt.id === "thought_level" ||
+        opt.category === "thought_level" ||
+        opt.id === "effort" ||
+        opt.id === "reasoning_effort"),
   );
 }
 
-function findModelOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
-  return configOptions.find((opt) => opt.id === "model" || opt.category === "model");
+function findModelOption(configOptions: SessionConfigOption[]): SelectConfigOption | undefined {
+  return configOptions.find(
+    (opt): opt is SelectConfigOption =>
+      opt.type === "select" && (opt.id === "model" || opt.category === "model"),
+  );
 }
 
 function deriveFallbackTitle(promptText: string): string {
@@ -240,7 +243,7 @@ export class RemoteAgentProxy {
     }
   }
 
-  buildAcpMcpServers(): AcpMcpServerHttp[] {
+  buildAcpMcpServers(): McpServer[] {
     if (!this.sshTransport) {
       throw new Error("RemoteAgentProxy is not started");
     }
@@ -327,8 +330,6 @@ export class RemoteAgentProxy {
       remoteCwd: resolvedCwd,
       agentName: this.acp.agentInfo.name,
       agentVersion: this.acp.agentInfo.version,
-      availableModels: res.availableModels,
-      currentModelId: res.currentModelId,
       configOptions: res.configOptions,
     };
     this.sessionId = res.sessionId;
@@ -453,8 +454,6 @@ export class RemoteAgentProxy {
       remoteCwd: resolvedCwd,
       agentName: this.acp.agentInfo.name,
       agentVersion: this.acp.agentInfo.version,
-      availableModels: res.availableModels,
-      currentModelId: res.currentModelId,
       configOptions: res.configOptions,
     };
     this.sessionId = res.sessionId;
@@ -500,22 +499,16 @@ export class RemoteAgentProxy {
     return items;
   }
 
-  async setConfigOption(configId: string, value: string): Promise<AcpConfigOption[]> {
+  async setConfigOption(configId: string, value: string): Promise<SessionConfigOption[]> {
     if (!this.acp || !this.sessionId) {
       throw new Error("No active ACP session");
     }
     const updated = await this.acp.setConfigOption(this.sessionId, configId, value);
     if (this.sessionInfo) {
       const nextConfigOptions = updated.length > 0 ? updated : this.sessionInfo.configOptions;
-      const modelOpt = findModelOption(nextConfigOptions);
       this.sessionInfo = {
         ...this.sessionInfo,
         configOptions: nextConfigOptions,
-        availableModels:
-          modelOpt && modelOpt.options.length > 0
-            ? modelOpt.options.map((o) => ({ modelId: o.value, name: o.name }))
-            : this.sessionInfo.availableModels,
-        currentModelId: modelOpt?.currentValue || this.sessionInfo.currentModelId,
       };
       if (this.sessionHasActivity) {
         await this.persistCurrentSession();
@@ -524,29 +517,23 @@ export class RemoteAgentProxy {
     return this.sessionInfo?.configOptions ?? updated;
   }
 
-  async setModel(modelId: string): Promise<void> {
-    if (!this.acp || !this.sessionId) {
+  async setModel(modelId: string): Promise<SessionConfigOption[]> {
+    if (!this.acp || !this.sessionId || !this.sessionInfo) {
       throw new Error("No active ACP session");
     }
-    const modelOpt = this.sessionInfo
-      ? findModelOption(this.sessionInfo.configOptions)
-      : undefined;
-    if (modelOpt) {
-      const resolvedValue = resolveModelConfigValue(modelOpt, modelId) ?? modelId;
-      await this.setConfigOption(modelOpt.id, resolvedValue);
-      return;
+    const modelOpt = findModelOption(this.sessionInfo.configOptions);
+    if (!modelOpt) {
+      throw new Error("Current session does not expose a configurable model option.");
     }
-
-    await this.acp.setModel(this.sessionId, modelId);
-    if (this.sessionInfo) {
-      this.sessionInfo = { ...this.sessionInfo, currentModelId: modelId };
-      if (this.sessionHasActivity) {
-        await this.persistCurrentSession();
-      }
-    }
+    const choices = flattenSelectOptions(modelOpt.options);
+    const value =
+      choices.find((o) => o.value === modelId)?.value ??
+      choices.find((o) => o.name === modelId)?.value ??
+      modelId;
+    return await this.setConfigOption(modelOpt.id, value);
   }
 
-  async setEffort(effortValue: string): Promise<AcpConfigOption[]> {
+  async setEffort(effortValue: string): Promise<SessionConfigOption[]> {
     if (!this.acp || !this.sessionId || !this.sessionInfo) {
       throw new Error("No active ACP session");
     }
@@ -642,52 +629,40 @@ export class RemoteAgentProxy {
     return this.config.ssh.localMode ? "localhost" : (this.config.ssh.host ?? "");
   }
 
-  private async handleInternalUpdate(params: Record<string, unknown>): Promise<void> {
-    const update = params.update;
-    if (update && typeof update === "object" && !Array.isArray(update)) {
-      const u = update as Record<string, unknown>;
-      const kind = typeof u.sessionUpdate === "string" ? u.sessionUpdate : "";
-      const updateSid = typeof params.sessionId === "string" ? params.sessionId : this.sessionId;
+  private async handleInternalUpdate(notification: SessionNotification): Promise<void> {
+    const { sessionId: updateSid, update } = notification;
 
-      if (kind === "session_info_update" && typeof u.title === "string") {
-        const title = u.title.trim();
-        if (title) {
-          if (this.loadingSessionId && updateSid === this.loadingSessionId) {
-            this.loadingSessionTitle = title;
-          }
-          if (this.sessionInfo && (!updateSid || updateSid === this.sessionInfo.sessionId)) {
-            this.sessionTitleFromAgent = true;
-            this.sessionHasActivity = true;
-            this.sessionInfo = { ...this.sessionInfo, title };
-            await this.persistCurrentSession();
-          }
+    if (update.sessionUpdate === "session_info_update" && typeof update.title === "string") {
+      const title = update.title.trim();
+      if (title) {
+        if (this.loadingSessionId && updateSid === this.loadingSessionId) {
+          this.loadingSessionTitle = title;
         }
-      } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
-        const parsed = parseAcpConfigOptions(u.configOptions);
-        if (
-          parsed.length > 0 &&
-          this.sessionInfo &&
-          (!updateSid || updateSid === this.sessionInfo.sessionId)
-        ) {
-          const modelOpt = findModelOption(parsed);
-          this.sessionInfo = {
-            ...this.sessionInfo,
-            configOptions: parsed,
-            availableModels:
-              modelOpt && modelOpt.options.length > 0
-                ? modelOpt.options.map((o) => ({ modelId: o.value, name: o.name }))
-                : this.sessionInfo.availableModels,
-            currentModelId: modelOpt?.currentValue || this.sessionInfo.currentModelId,
-          };
-          if (this.sessionHasActivity) {
-            await this.persistCurrentSession();
-          }
+        if (this.sessionInfo && updateSid === this.sessionInfo.sessionId) {
+          this.sessionTitleFromAgent = true;
+          this.sessionHasActivity = true;
+          this.sessionInfo = { ...this.sessionInfo, title };
+          await this.persistCurrentSession();
+        }
+      }
+    } else if (update.sessionUpdate === "config_option_update") {
+      if (
+        update.configOptions.length > 0 &&
+        this.sessionInfo &&
+        updateSid === this.sessionInfo.sessionId
+      ) {
+        this.sessionInfo = {
+          ...this.sessionInfo,
+          configOptions: update.configOptions,
+        };
+        if (this.sessionHasActivity) {
+          await this.persistCurrentSession();
         }
       }
     }
 
     if (this.updateCallback) {
-      await this.updateCallback(params);
+      await this.updateCallback(notification);
     }
   }
 
@@ -732,7 +707,7 @@ export class RemoteAgentProxy {
       title: this.sessionInfo.title,
       remoteHost: this.sessionInfo.remoteHost,
       remoteCwd: this.sessionInfo.remoteCwd,
-      modelId: modelOpt?.currentValue || this.sessionInfo.currentModelId || undefined,
+      modelId: modelOpt?.currentValue || undefined,
       effort: effortOpt?.currentValue || undefined,
       createdAt: this.sessionCreatedAt || Date.now(),
       updatedAt: Date.now(),

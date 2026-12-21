@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import type {
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from "@agentclientprotocol/sdk";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import {
@@ -102,53 +106,40 @@ function parseCli(argv: string[]) {
 }
 
 function makeStreamPrinter(): UpdateCallback {
-  return (params) => {
-    const update = params.update;
-    if (!update || typeof update !== "object" || Array.isArray(update)) return;
-    const u = update as Record<string, unknown>;
-    const { kind, text } = extractUpdateText(u);
-    if (kind === "agent_message_chunk" && text) {
-      process.stdout.write(text);
-    } else if (kind === "tool_call") {
-      const title = String(u.title ?? u.toolCallId ?? "tool");
-      process.stderr.write(`\n[tool_call] ${title}\n`);
-    } else if (kind === "tool_call_update") {
-      const status = String(u.status ?? "");
-      if (status === "completed" || status === "failed") {
-        const title = String(u.title ?? u.toolCallId ?? "tool");
-        process.stderr.write(`[tool_call ${status}] ${title}\n`);
+  return ({ update }) => {
+    if (update.sessionUpdate === "agent_message_chunk") {
+      const text = extractUpdateText(update);
+      if (text) process.stdout.write(text);
+    } else if (update.sessionUpdate === "tool_call") {
+      process.stderr.write(`\n[tool_call] ${update.title || update.toolCallId}\n`);
+    } else if (update.sessionUpdate === "tool_call_update") {
+      if (update.status === "completed" || update.status === "failed") {
+        process.stderr.write(`[tool_call ${update.status}] ${update.title || update.toolCallId}\n`);
       }
     }
   };
 }
 
 async function interactivePermissionHandler(
-  params: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
+  params: RequestPermissionRequest,
+): Promise<RequestPermissionResponse> {
   if (!process.stdin.isTTY) {
     return autoDenyPermission(params);
   }
-  const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
-  const title = String(toolCall.title ?? toolCall.kind ?? "Tool call");
-  const options = Array.isArray(params.options)
-    ? (params.options as Array<Record<string, unknown>>)
-    : [];
+  const title = params.toolCall.title ?? params.toolCall.name ?? params.toolCall.kind ?? "Tool call";
 
   process.stderr.write(`\n[permission requested] ${title}\n`);
-  options.forEach((opt, i) => {
-    const name = String(opt.name ?? opt.optionId ?? opt.id ?? `option ${i + 1}`);
-    const kind = String(opt.kind ?? "");
-    process.stderr.write(`  ${i + 1}. ${name} (${kind})\n`);
+  params.options.forEach((opt, i) => {
+    process.stderr.write(`  ${i + 1}. ${opt.name} (${opt.kind})\n`);
   });
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
     const answer = (await rl.question("Select option [1]: ")).trim();
     const idx = answer === "" ? 0 : Number.parseInt(answer, 10) - 1;
-    const chosen = options[idx];
-    const optId = chosen?.optionId ?? chosen?.id;
-    if (typeof optId === "string" && optId) {
-      return { outcome: { outcome: "selected", optionId: optId } };
+    const chosen = params.options[idx];
+    if (chosen) {
+      return { outcome: { outcome: "selected", optionId: chosen.optionId } };
     }
     return { outcome: { outcome: "cancelled" } };
   } finally {

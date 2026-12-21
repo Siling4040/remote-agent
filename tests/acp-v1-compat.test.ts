@@ -2,9 +2,8 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AcpClient,
-  AcpError,
-  parseAcpConfigOptions,
-  resolveModelConfigValue,
+  flattenSelectOptions,
+  type SelectConfigOption,
 } from "../src/acp-client.js";
 import { parseProxyConfig } from "../src/config.js";
 import { RemoteAgentProxy, type SessionHistoryRecord } from "../src/proxy.js";
@@ -15,49 +14,25 @@ const DUMMY_MCP = resolve(TESTS_DIR, "dummy-mcp-server.mjs");
 const STRICT_ACP_AGENT = resolve(TESTS_DIR, "strict-acp-agent.mjs");
 
 describe("ACP v1 spec compatibility", () => {
-  it("parses grouped and ungrouped configOptions and resolves opaque [provider, model] values", () => {
-    const parsed = parseAcpConfigOptions([
+  it("flattens both grouped and ungrouped SessionConfigSelectOptions", () => {
+    const grouped = flattenSelectOptions([
       {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue: '["provider-a","model-pro"]',
+        group: "provider-a",
+        name: "Provider A",
         options: [
           {
-            group: "provider-a",
-            name: "Provider A",
-            options: [
-              {
-                value: '["provider-a","model-pro"]',
-                name: "Model Pro",
-                description: "Flagship reasoning model",
-              },
-              {
-                value: '["provider-a","model-mini"]',
-                name: "Model Mini",
-              },
-            ],
+            value: '["provider-a","model-pro"]',
+            name: "Model Pro",
+            description: "Flagship reasoning model",
+          },
+          {
+            value: '["provider-a","model-mini"]',
+            name: "Model Mini",
           },
         ],
       },
-      {
-        id: "reasoning_effort",
-        name: "Reasoning effort",
-        category: "thought_level",
-        type: "select",
-        currentValue: "",
-        options: [
-          { value: "", name: "Provider default" },
-          { value: "medium", name: "Medium" },
-          { value: "high", name: "High" },
-        ],
-      },
     ]);
-
-    const modelOpt = parsed.find((c) => c.id === "model");
-    expect(modelOpt).toBeDefined();
-    expect(modelOpt!.options).toEqual([
+    expect(grouped).toEqual([
       {
         value: '["provider-a","model-pro"]',
         name: "Model Pro",
@@ -73,22 +48,12 @@ describe("ACP v1 spec compatibility", () => {
       },
     ]);
 
-    expect(resolveModelConfigValue(modelOpt!, '["provider-a","model-mini"]')).toBe(
-      '["provider-a","model-mini"]',
-    );
-    expect(resolveModelConfigValue(modelOpt!, "model-mini")).toBe(
-      '["provider-a","model-mini"]',
-    );
-    expect(resolveModelConfigValue(modelOpt!, "provider-a/model-mini")).toBe(
-      '["provider-a","model-mini"]',
-    );
-    expect(resolveModelConfigValue(modelOpt!, "Model Pro")).toBe(
-      '["provider-a","model-pro"]',
-    );
-
-    const effortOpt = parsed.find((c) => c.id === "reasoning_effort");
-    expect(effortOpt?.currentValue).toBe("");
-    expect(effortOpt?.options.map((o) => o.value)).toEqual(["", "medium", "high"]);
+    const flat = flattenSelectOptions([
+      { value: "", name: "Provider default" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ]);
+    expect(flat.map((o) => o.value)).toEqual(["", "medium", "high"]);
   });
 
   it("rejects missing or relative cwd in AcpClient without falling back to '.'", async () => {
@@ -105,7 +70,7 @@ describe("ACP v1 spec compatibility", () => {
     const client = new AcpClient(cfg.agent);
     await client.attachAndInitialize(channel);
     try {
-      await expect(client.newSession()).rejects.toThrow(AcpError);
+      await expect(client.newSession()).rejects.toThrow(/absolute cwd/i);
       await expect(client.newSession({ cwd: "." })).rejects.toThrow(/absolute path/i);
       await expect(client.newSession({ cwd: "relative/dir" })).rejects.toThrow(/absolute path/i);
     } finally {
@@ -142,6 +107,15 @@ describe("ACP v1 spec compatibility", () => {
       },
     });
 
+    const getModelOpt = () =>
+      proxy.sessionInfo?.configOptions.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "model",
+      );
+    const getEffortOpt = () =>
+      proxy.sessionInfo?.configOptions.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "reasoning_effort",
+      );
+
     await proxy.start();
     try {
       expect(proxy.acp?.supportsHttpMcp).toBe(true);
@@ -150,25 +124,26 @@ describe("ACP v1 spec compatibility", () => {
       expect(proxy.acp?.supportsCloseSession).toBe(true);
 
       const info1 = await proxy.openSessionWithInfo();
-      expect(info1.currentModelId).toBe('["provider-a","model-pro"]');
-      expect(info1.availableModels.map((m) => m.name)).toEqual([
+      const modelOpt = getModelOpt();
+      expect(modelOpt?.currentValue).toBe('["provider-a","model-pro"]');
+      expect(flattenSelectOptions(modelOpt!.options).map((m) => m.name)).toEqual([
         "Model Pro",
         "Model Mini",
       ]);
 
-      // Model switching via configOptions (never session/set_model)
-      await proxy.setModel("model-mini");
-      expect(proxy.sessionInfo?.currentModelId).toBe('["provider-a","model-mini"]');
+      // Model switching via standard session/set_config_option
+      await proxy.setModel("Model Mini");
+      expect(getModelOpt()?.currentValue).toBe('["provider-a","model-mini"]');
 
       await proxy.setModel('["provider-a","model-pro"]');
-      expect(proxy.sessionInfo?.currentModelId).toBe('["provider-a","model-pro"]');
+      expect(getModelOpt()?.currentValue).toBe('["provider-a","model-pro"]');
 
       // Effort switching to "high" and back to "" ("Provider default")
-      const afterHigh = await proxy.setEffort("high");
-      expect(afterHigh.find((c) => c.id === "reasoning_effort")?.currentValue).toBe("high");
+      await proxy.setEffort("high");
+      expect(getEffortOpt()?.currentValue).toBe("high");
 
-      const afterDefault = await proxy.setEffort("");
-      expect(afterDefault.find((c) => c.id === "reasoning_effort")?.currentValue).toBe("");
+      await proxy.setEffort("");
+      expect(getEffortOpt()?.currentValue).toBe("");
 
       // Run a turn that asks for permission (with toolCallId only) and calls Host A MCP tool
       const turn = await proxy.sendMessage(
@@ -184,7 +159,7 @@ describe("ACP v1 spec compatibility", () => {
       // Resume session 1 in the same process -> succeeds only because session 1 was closed
       const resumed1 = await proxy.resumeSession(info1.sessionId);
       expect(resumed1.sessionId).toBe(info1.sessionId);
-      expect(resumed1.currentModelId).toBe('["provider-a","model-pro"]');
+      expect(getModelOpt()?.currentValue).toBe('["provider-a","model-pro"]');
 
       // Resuming the already-active session returns cleanly instead of failing with "already active"
       const resumedSame = await proxy.resumeSession(info1.sessionId);

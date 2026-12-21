@@ -1,3 +1,4 @@
+import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { execFile } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +7,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { flattenSelectOptions, type SelectConfigOption } from "../src/acp-client.js";
 import { parseProxyConfig, type ProxyConfig } from "../src/config.js";
 import {
   RemoteAgentProxy,
@@ -108,7 +110,7 @@ describe("Shared SSH TCP transport & End-to-End turns", () => {
   it("runs full multi-turn E2E over shared SSH TCP (ControlMaster mode)", async () => {
     const cfg = makeConfig({ multiplexMode: "control-master", aggregate: false, autoApprove: true });
     const proxy = new RemoteAgentProxy(cfg);
-    const seenUpdates: Array<Record<string, unknown>> = [];
+    const seenUpdates: SessionNotification[] = [];
 
     await proxy.start();
     try {
@@ -219,12 +221,21 @@ describe("Shared SSH TCP transport & End-to-End turns", () => {
     await proxy.start();
     try {
       const info = await proxy.openSessionWithInfo();
-      expect(info.availableModels.map((m) => m.modelId)).toEqual(["model-default", "model-fast"]);
-      expect(info.currentModelId).toBe("model-default");
+      const modelOpt = info.configOptions.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "model",
+      );
+      expect(flattenSelectOptions(modelOpt!.options).map((o) => o.value)).toEqual([
+        "model-default",
+        "model-fast",
+      ]);
+      expect(modelOpt?.currentValue).toBe("model-default");
       expect(info.remoteCwd).toBe(process.env.HOME);
 
       await proxy.setModel("model-fast");
-      expect(proxy.sessionInfo?.currentModelId).toBe("model-fast");
+      const updatedModel = proxy.sessionInfo?.configOptions.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "model",
+      );
+      expect(updatedModel?.currentValue).toBe("model-fast");
 
       const turn = await proxy.sendMessage(
         JSON.stringify({
@@ -267,10 +278,10 @@ describe("Shared SSH TCP transport & End-to-End turns", () => {
       },
     });
 
-    const replayedUpdates: Array<Record<string, unknown>> = [];
+    const replayedUpdates: SessionNotification[] = [];
     const proxyA = new RemoteAgentProxy(cfg, {
-      updateCallback: (params) => {
-        replayedUpdates.push(params);
+      updateCallback: (notification) => {
+        replayedUpdates.push(notification);
       },
     });
     proxyA.registerSessionHistoryStorage(makeCallbacks("window-A"));
@@ -283,16 +294,24 @@ describe("Shared SSH TCP transport & End-to-End turns", () => {
 
       // Effort switch
       const updatedOpts = await proxyA.setEffort("medium");
-      expect(updatedOpts.find((c) => c.id === "thought_level")?.currentValue).toBe("medium");
+      const effortAfter = updatedOpts.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "thought_level",
+      );
+      expect(effortAfter?.currentValue).toBe("medium");
 
       // Model switch via configOptions updates available effort choices too
       await proxyA.setModel("model-fast");
-      expect(proxyA.sessionInfo?.currentModelId).toBe("model-fast");
-      expect(
-        proxyA.sessionInfo?.configOptions
-          .find((c) => c.id === "thought_level")
-          ?.options.map((o) => o.value),
-      ).toEqual(["low", "medium"]);
+      const modelAfter = proxyA.sessionInfo?.configOptions.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "model",
+      );
+      const effortFast = proxyA.sessionInfo?.configOptions.find(
+        (c): c is SelectConfigOption => c.type === "select" && c.id === "thought_level",
+      );
+      expect(modelAfter?.currentValue).toBe("model-fast");
+      expect(flattenSelectOptions(effortFast!.options).map((o) => o.value)).toEqual([
+        "low",
+        "medium",
+      ]);
 
       // Prompt triggers history save and session_info_update title update
       await proxyA.sendMessage(
@@ -333,9 +352,7 @@ describe("Shared SSH TCP transport & End-to-End turns", () => {
       expect(locks.get(info1.sessionId)).toBe("window-A");
       expect(locks.has(info2.sessionId)).toBe(false);
       expect(
-        replayedUpdates.some(
-          (u) => (u.update as Record<string, unknown>)?.sessionUpdate === "user_message_chunk",
-        ),
+        replayedUpdates.some((u) => u.update.sessionUpdate === "user_message_chunk"),
       ).toBe(true);
     } finally {
       await proxyA.close();
