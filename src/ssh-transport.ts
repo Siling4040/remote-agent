@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import { posixShellQuote, type AgentConfig, type SshConfig, type TunnelConfig } from "./config.js";
 
@@ -10,8 +10,45 @@ const ALLOCATED_PORT_RE = /Allocated port (\d+) for remote forward/i;
 const FORWARD_SUCCESS_RE = /remote forward success for:\s*listen\s+[^:]+:(\d+)/i;
 const ALL_FORWARDS_RE = /All remote forwarding requests processed/i;
 const REMOTE_HOME_RE = /^__REMOTE_AGENT_HOME__=(.+)$/;
+const ENV_ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 
 export type LogCallback = (line: string) => void;
+
+export interface RemoteExecResult {
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Split leading `KEY=val` environment assignment tokens from a command array.
+ */
+export function splitLeadingEnvAssignments(command: string[]): {
+  env: Record<string, string>;
+  args: string[];
+} {
+  const env: Record<string, string> = {};
+  let idx = 0;
+  while (idx < command.length) {
+    const token = command[idx]!;
+    const match = ENV_ASSIGNMENT_RE.exec(token);
+    if (!match) break;
+    env[match[1]!] = match[2]!;
+    idx++;
+  }
+  return { env, args: command.slice(idx) };
+}
+
+function formatShellExec(command: string[]): string {
+  const { env, args } = splitLeadingEnvAssignments(command);
+  if (args.length === 0) {
+    throw new SshTransportError("Remote command has no executable after environment assignments");
+  }
+  const envPrefix = Object.entries(env).map(
+    ([key, value]) => `${key}=${posixShellQuote(value)}`,
+  );
+  const quotedArgs = args.map(posixShellQuote);
+  return [...envPrefix, "exec", ...quotedArgs].join(" ");
+}
 
 export class SshTransportError extends Error {
   constructor(message: string) {
@@ -108,8 +145,19 @@ export class SshSharedTransport {
     return args;
   }
 
+  private buildLocalEnv(envOverrides: Record<string, string>): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (this.sshConfig.ensureLocalBinPath && env.HOME && !("PATH" in envOverrides)) {
+      const localBin = join(env.HOME, ".local", "bin");
+      const currentPath = env.PATH ?? "";
+      if (!currentPath.split(delimiter).includes(localBin)) {
+        env.PATH = currentPath ? `${localBin}${delimiter}${currentPath}` : localBin;
+      }
+    }
+    return { ...env, ...envOverrides };
+  }
+
   formatRemoteCommand(agentCommand: string[]): string {
-    const quoted = agentCommand.map(posixShellQuote).join(" ");
     const parts: string[] = [];
     if (this.sshConfig.detectRemoteHome) {
       parts.push(`printf '__REMOTE_AGENT_HOME__=%s\\n' "$HOME" >&2`);
@@ -117,8 +165,50 @@ export class SshSharedTransport {
     if (this.sshConfig.ensureLocalBinPath) {
       parts.push(`export PATH="$HOME/.local/bin:$PATH"`);
     }
-    parts.push(`exec ${quoted}`);
+    parts.push(formatShellExec(agentCommand));
     return parts.join("; ");
+  }
+
+  formatRemoteExecCommand(command: string[]): string {
+    const parts: string[] = [];
+    if (this.sshConfig.ensureLocalBinPath) {
+      parts.push(`export PATH="$HOME/.local/bin:$PATH"`);
+    }
+    parts.push(formatShellExec(command));
+    return parts.join("; ");
+  }
+
+  buildExecArgs(command: string[]): string[] {
+    if (!this.sshConfig.host) {
+      throw new SshTransportError("ssh.host must be set to execute remote command");
+    }
+    const remoteCmd = this.formatRemoteExecCommand(command);
+    if (
+      this.sshConfig.multiplexMode === "control-master" &&
+      this.controlSocketPath &&
+      this.isAlive
+    ) {
+      return [
+        ...this.baseSshArgs(),
+        "-S",
+        this.controlSocketPath,
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "BatchMode=yes",
+        "-T",
+        this.sshConfig.host,
+        remoteCmd,
+      ];
+    }
+    return [
+      ...this.baseSshArgs(),
+      "-T",
+      "-o",
+      "BatchMode=yes",
+      this.sshConfig.host,
+      remoteCmd,
+    ];
   }
 
   buildMasterArgs(controlPath: string): string[] {
@@ -263,10 +353,12 @@ export class SshSharedTransport {
    */
   spawnAcpChannel(agentConfig: AgentConfig): SpawnedAcpChannel {
     if (this.sshConfig.localMode) {
-      const [cmd, ...args] = agentConfig.command;
+      const { env: envOverrides, args } = splitLeadingEnvAssignments(agentConfig.command);
+      const [cmd, ...rest] = args;
       if (!cmd) throw new SshTransportError("agent.command is empty");
-      const proc = spawn(cmd, args, {
+      const proc = spawn(cmd, rest, {
         stdio: ["pipe", "pipe", "pipe"],
+        env: this.buildLocalEnv(envOverrides),
       });
       return { process: proc, ownsSharedConnection: false };
     }
@@ -292,6 +384,96 @@ export class SshSharedTransport {
       stdio: ["pipe", "pipe", "pipe"],
     });
     return { process: proc, ownsSharedConnection: false };
+  }
+
+  /**
+   * Execute a short-lived command on the same target host (local subprocess in
+   * `localMode`, multiplexed over the ControlMaster socket in `control-master`
+   * mode, or a lightweight `ssh -T -o BatchMode=yes` invocation in
+   * `single-process` mode).
+   */
+  execRemoteCommand(
+    command: string[],
+    options: { timeoutMs?: number } = {},
+  ): Promise<RemoteExecResult> {
+    if (command.length === 0) {
+      return Promise.reject(new SshTransportError("Remote command is empty"));
+    }
+
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    let proc: ChildProcess;
+
+    if (this.sshConfig.localMode) {
+      const { env: envOverrides, args } = splitLeadingEnvAssignments(command);
+      const [cmd, ...rest] = args;
+      if (!cmd) {
+        return Promise.reject(
+          new SshTransportError("Remote command has no executable after environment assignments"),
+        );
+      }
+      proc = spawn(cmd, rest, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: this.buildLocalEnv(envOverrides),
+      });
+    } else {
+      let sshArgs: string[];
+      try {
+        sshArgs = this.buildExecArgs(command);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      this.log(
+        `[SSH] Executing remote command: ${this.sshConfig.sshBinary} ${sshArgs.slice(0, -1).join(" ")} <remote-cmd>`,
+      );
+      proc = spawn(this.sshConfig.sshBinary, sshArgs, {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    }
+
+    return new Promise<RemoteExecResult>((resolve, reject) => {
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+
+      const finish = (err: Error | null, result?: RemoteExecResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(result!);
+      };
+
+      const timer = setTimeout(() => {
+        void terminateProcess(proc, 1000);
+        finish(new SshTransportError(`Remote command timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      proc.stdout?.on("data", (chunk: Buffer | string) => {
+        stdoutChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+      proc.stderr?.on("data", (chunk: Buffer | string) => {
+        stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+
+      proc.once("error", (err) => {
+        finish(new SshTransportError(`Failed to execute remote command: ${err.message}`));
+      });
+
+      proc.once("close", (code, signal) => {
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        if (code !== 0) {
+          const detail = stderr.trim();
+          finish(
+            new SshTransportError(
+              `Remote command exited with code ${code ?? "null"}${signal ? ` (signal ${signal})` : ""}${detail ? `: ${detail}` : ""}`,
+            ),
+          );
+          return;
+        }
+        finish(null, { stdout, stderr });
+      });
+    });
   }
 
   private attachStderrReader(

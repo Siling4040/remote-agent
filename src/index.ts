@@ -3,6 +3,16 @@ export {
   type InitializeResponse,
   type McpServer,
   type PromptResponse,
+  type QuotaCapabilities,
+  type QuotaMeter,
+  type QuotaMeterId,
+  type QuotaMeterStatus,
+  type QuotaPool,
+  type QuotaPoolId,
+  type QuotaPoolState,
+  type QuotaStatusRequest,
+  type QuotaStatusResponse,
+  type QuotaStatusUpdateNotification,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
@@ -12,7 +22,7 @@ export {
   type SessionNotification,
   type SessionUpdate,
   type StopReason,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 export {
   AcpClient,
   autoApprovePermission,
@@ -23,10 +33,20 @@ export {
   type DisconnectCallback,
   type FlattenedConfigOptionChoice,
   type PermissionCallback,
+  type QuotaUpdateCallback,
   type SelectConfigOption,
   type TurnResult,
   type UpdateCallback,
 } from "./acp-client.js";
+export {
+  deriveAgyUsageCommand,
+  isAgyAgent,
+  parseAgyUsageOutput,
+  translateAgyUsageData,
+  type AgyUsageBucket,
+  type AgyUsageGroup,
+  type AgyUsagePayload,
+} from "./agy-quota.js";
 export {
   AgentConfigSchema,
   ProxyConfigSchema,
@@ -71,6 +91,8 @@ export {
 export {
   SshSharedTransport,
   SshTransportError,
+  splitLeadingEnvAssignments,
   type LogCallback,
+  type RemoteExecResult,
   type SpawnedAcpChannel,
 } from "./ssh-transport.js";

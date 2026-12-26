@@ -2,7 +2,7 @@
 import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import {

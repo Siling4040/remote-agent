@@ -1,17 +1,24 @@
 import type {
   McpServer,
+  QuotaStatusResponse,
   SessionConfigOption,
   SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   AcpClient,
   flattenSelectOptions,
   type DisconnectCallback,
   type PermissionCallback,
+  type QuotaUpdateCallback,
   type SelectConfigOption,
   type TurnResult,
   type UpdateCallback,
 } from "./acp-client.js";
+import {
+  deriveAgyUsageCommand,
+  isAgyAgent,
+  parseAgyUsageOutput,
+} from "./agy-quota.js";
 import {
   parseProxyConfig,
   validateConfigForRun,
@@ -71,6 +78,7 @@ export interface SessionHistoryStorageCallbacks {
 export interface RemoteAgentProxyOptions {
   permissionCallback?: PermissionCallback;
   updateCallback?: UpdateCallback;
+  quotaUpdateCallback?: QuotaUpdateCallback;
   onDisconnect?: DisconnectCallback;
   log?: LogCallback;
   sessionHistory?: SessionHistoryStorageCallbacks;
@@ -143,6 +151,7 @@ export class RemoteAgentProxy {
 
   private readonly permissionCallback?: PermissionCallback;
   private readonly updateCallback?: UpdateCallback;
+  private readonly quotaUpdateCallback?: QuotaUpdateCallback;
   private readonly disconnectCallback?: DisconnectCallback;
   private readonly log: LogCallback;
   private sessionHistory?: SessionHistoryStorageCallbacks;
@@ -159,6 +168,7 @@ export class RemoteAgentProxy {
     this.config = parseProxyConfig(config);
     this.permissionCallback = options.permissionCallback;
     this.updateCallback = options.updateCallback;
+    this.quotaUpdateCallback = options.quotaUpdateCallback;
     this.disconnectCallback = options.onDisconnect;
     this.log = options.log ?? (() => {});
     this.sessionHistory = options.sessionHistory;
@@ -177,6 +187,16 @@ export class RemoteAgentProxy {
 
   get isStarted(): boolean {
     return this.started && Boolean(this.acp?.isConnected) && Boolean(this.sshTransport?.isAlive);
+  }
+
+  private get isAgyFallback(): boolean {
+    if (!this.acp) return false;
+    return isAgyAgent(this.config.agent.command, this.acp.agentInfo.name);
+  }
+
+  get supportsQuota(): boolean {
+    if (!this.started || !this.acp?.isConnected) return false;
+    return this.acp.supportsQuota || this.isAgyFallback;
   }
 
   /**
@@ -223,6 +243,7 @@ export class RemoteAgentProxy {
       this.acp = new AcpClient(this.config.agent, {
         permissionCallback: this.permissionCallback,
         updateCallback: (params) => this.handleInternalUpdate(params),
+        quotaUpdateCallback: this.quotaUpdateCallback,
         onDisconnect: (reason) => {
           this.started = false;
           this.sessionId = null;
@@ -585,6 +606,38 @@ export class RemoteAgentProxy {
     if (this.acp && this.sessionId) {
       await this.acp.cancel(this.sessionId);
     }
+  }
+
+  /**
+   * Fetch the current quota snapshot for the connected agent.
+   *
+   * - If the agent advertises ACP `agentCapabilities.quota`, calls `quota/status`.
+   * - Else if the agent is `agy` (Antigravity CLI), runs `agy usage --json` on
+   *   the same host and translates the result into `QuotaStatusResponse`.
+   * - Else returns `null`.
+   */
+  async getQuotaStatus(options: { timeoutMs?: number } = {}): Promise<QuotaStatusResponse | null> {
+    if (!this.started || !this.acp) {
+      throw new Error("RemoteAgentProxy is not started");
+    }
+    if (!this.sshTransport || !this.sshTransport.isAlive) {
+      throw new Error("Shared SSH transport is no longer alive");
+    }
+
+    if (this.acp.supportsQuota) {
+      return await this.acp.getQuotaStatus(options.timeoutMs);
+    }
+
+    if (this.isAgyFallback) {
+      const cmd = deriveAgyUsageCommand(this.config.agent.command);
+      this.log(`[Quota] Running agy fallback command: ${cmd.join(" ")}`);
+      const { stdout } = await this.sshTransport.execRemoteCommand(cmd, {
+        timeoutMs: options.timeoutMs ?? this.config.agent.initTimeoutMs,
+      });
+      return parseAgyUsageOutput(stdout);
+    }
+
+    return null;
   }
 
   async close(): Promise<void> {

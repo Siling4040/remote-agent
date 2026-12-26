@@ -135,6 +135,12 @@ if (isMaster && noCmd && reverseSpec) {
     child.kill("SIGTERM");
     tcpServer.close();
   });
+} else if (!isMaster && !noCmd && !controlPath && !reverseSpec && positional.length >= 2) {
+  // Plain remote exec (`ssh -T -o BatchMode=yes <host> <cmd>`)
+  const remoteCmd = positional[1];
+  const child = spawn("sh", ["-c", remoteCmd], { stdio: "inherit" });
+  child.on("exit", (code) => process.exit(code ?? 0));
+  process.on("SIGTERM", () => child.kill("SIGTERM"));
 } else {
   process.stderr.write(`fake-ssh: unsupported args: ${JSON.stringify(args)}\n`);
   process.exit(2);

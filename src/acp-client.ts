@@ -9,6 +9,7 @@ import {
   type InitializeResponse,
   type McpServer,
   type PromptResponse,
+  type QuotaStatusResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SendRequestOptions,
@@ -18,7 +19,7 @@ import {
   type SessionNotification,
   type SessionUpdate,
   type StopReason,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import type { ChildProcess } from "node:child_process";
 import { posix as posixPath, win32 as win32Path } from "node:path";
 import { createInterface } from "node:readline";
@@ -29,6 +30,7 @@ import { terminateProcess, type LogCallback, type SpawnedAcpChannel } from "./ss
 const REMOTE_HOME_RE = /^__REMOTE_AGENT_HOME__=(.+)$/;
 
 export type UpdateCallback = (notification: SessionNotification) => void | Promise<void>;
+export type QuotaUpdateCallback = (quota: QuotaStatusResponse) => void | Promise<void>;
 export type PermissionCallback = (
   params: RequestPermissionRequest,
 ) => RequestPermissionResponse | Promise<RequestPermissionResponse>;
@@ -124,6 +126,7 @@ export class AcpClient {
   private readonly agentConfig: AgentConfig;
   private readonly permissionCallback?: PermissionCallback;
   private readonly globalUpdateCallback?: UpdateCallback;
+  private readonly quotaUpdateCallback?: QuotaUpdateCallback;
   private readonly disconnectCallback?: DisconnectCallback;
   private readonly log: LogCallback;
 
@@ -137,12 +140,14 @@ export class AcpClient {
   private readonly stderrTail: string[] = [];
   private turnUpdateCallback: UpdateCallback | null = null;
   private updateQueue: Promise<void> = Promise.resolve();
+  private quotaUpdateQueue: Promise<void> = Promise.resolve();
 
   constructor(
     agentConfig: AgentConfig,
     options: {
       permissionCallback?: PermissionCallback;
       updateCallback?: UpdateCallback;
+      quotaUpdateCallback?: QuotaUpdateCallback;
       onDisconnect?: DisconnectCallback;
       log?: LogCallback;
     } = {},
@@ -150,6 +155,7 @@ export class AcpClient {
     this.agentConfig = agentConfig;
     this.permissionCallback = options.permissionCallback;
     this.globalUpdateCallback = options.updateCallback;
+    this.quotaUpdateCallback = options.quotaUpdateCallback;
     this.disconnectCallback = options.onDisconnect;
     this.log = options.log ?? (() => {});
   }
@@ -191,6 +197,10 @@ export class AcpClient {
     return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.close);
   }
 
+  get supportsQuota(): boolean {
+    return Boolean(this.initResult?.agentCapabilities?.quota);
+  }
+
   async attachAndInitialize(channel: SpawnedAcpChannel): Promise<InitializeResponse> {
     if (this.proc && this.connection && this.initResult) {
       return this.initResult;
@@ -208,6 +218,7 @@ export class AcpClient {
     this.stderrTail.length = 0;
     this.detectedRemoteHome = "";
     this.updateQueue = Promise.resolve();
+    this.quotaUpdateQueue = Promise.resolve();
 
     proc.stdin.on("error", () => {});
 
@@ -236,6 +247,18 @@ export class AcpClient {
           .catch((err) => {
             this.log(
               `[ACP] Update handler error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+      })
+      .onNotification(methods.client.quota.statusUpdate, ({ params }) => {
+        if (!this.quotaUpdateCallback) return;
+        this.quotaUpdateQueue = this.quotaUpdateQueue
+          .then(async () => {
+            await this.quotaUpdateCallback?.(params);
+          })
+          .catch((err) => {
+            this.log(
+              `[ACP] Quota update handler error: ${err instanceof Error ? err.message : String(err)}`,
             );
           });
       })
@@ -520,6 +543,14 @@ export class AcpClient {
   async cancel(sessionId: string): Promise<void> {
     if (!this.isConnected || !this.connection) return;
     await this.connection.agent.notify(methods.agent.session.cancel, { sessionId });
+  }
+
+  async getQuotaStatus(timeoutMs?: number): Promise<QuotaStatusResponse> {
+    return await this.callWithTimeout(
+      methods.agent.quota.status,
+      timeoutMs ?? this.agentConfig.initTimeoutMs,
+      (agent, opts) => agent.request(methods.agent.quota.status, {}, opts),
+    );
   }
 
   private async callWithTimeout<T>(
